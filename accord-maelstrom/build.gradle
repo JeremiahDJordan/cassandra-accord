@@ -20,12 +20,14 @@ plugins {
     id 'accord.java-conventions'
 }
 
+evaluationDependsOn(':accord-core')
+
 dependencies {
     implementation project(':accord-core')
     implementation group: 'com.google.code.findbugs', name: 'jsr305', version: '3.0.2'
     implementation 'com.google.code.gson:gson:2.8.7'
 
-    testImplementation project(':accord-core').sourceSets.test.output
+    testImplementation rootProject.project(':accord-core').sourceSets.test.output
 }
 
 jar {
