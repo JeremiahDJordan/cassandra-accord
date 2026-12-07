@@ -670,7 +670,8 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
             if (entry == null || entry.outOfBounds(txnId))
                 return notWitnessed;
 
-            if (txnId.compareTo(entry.locallyWitnessedBefore()) < 0)
+            // a visibility sync point marks its own id witnessed, as when awaiting visibility
+            if (txnId.compareTo(entry.locallyWitnessedBefore()) <= 0)
                 return notWitnessed.without(Ranges.of(entry.range));
 
             return notWitnessed;
