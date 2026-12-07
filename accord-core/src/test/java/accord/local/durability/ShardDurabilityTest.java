@@ -40,7 +40,12 @@ import accord.local.DurableBefore;
 import accord.local.Node;
 import accord.local.ShardDistributor;
 import accord.local.UniqueTimeService.AtomicUniqueTime;
+import accord.local.durability.DurabilityService.SyncLocal;
+import accord.local.durability.DurabilityService.SyncReadable;
+import accord.local.durability.DurabilityService.SyncRemote;
 import accord.primitives.Range;
+import accord.primitives.Ranges;
+import accord.primitives.TxnId;
 import accord.topology.Topology;
 import accord.utils.DefaultRandom;
 import accord.utils.RandomSource;
@@ -76,6 +81,41 @@ public class ShardDurabilityTest
             Assertions.assertFalse(view.stopping(), "scheduler for " + ALL + " is stopping");
         }
         Assertions.assertTrue(found);
+    }
+
+    @Test
+    public void testAdhocRequestAfterSchedulerStopped()
+    {
+        Topology topology = new Topology(1, shard(ALL, idList(1, 2, 3)));
+        Node node = createNode(topology);
+        ShardDurability durability = new ShardDurability(node);
+        durability.start();
+
+        // a finished request leaves a stopped adhoc scheduler registered: Scheduler.NEVER_RUN_SCHEDULED never runs its removal
+        durability.request(timedOut("first"));
+        ShardDurability.ImmutableView view = durability.immutableView();
+        Assertions.assertTrue(view.advance());
+        Assertions.assertTrue(view.stopped(), "adhoc scheduler did not stop after its only request finished");
+
+        durability.request(request("live"));
+        view = durability.immutableView();
+        boolean found = false;
+        while (view.advance())
+            found |= !view.stopped() && "live".equals(view.requestedBy());
+        Assertions.assertTrue(found, "live request was not scheduled");
+    }
+
+    private static DurabilityRequest timedOut(String requestedBy)
+    {
+        DurabilityRequest request = request(requestedBy);
+        request.timeout();
+        return request;
+    }
+
+    private static DurabilityRequest request(String requestedBy)
+    {
+        DurabilityLevel level = new DurabilityLevel(SyncLocal.KnownToSelf, SyncRemote.NoRemote, SyncReadable.UnknownReadable, null);
+        return new DurabilityRequest(requestedBy, null, TxnId.NONE, Ranges.of(IntKey.range(10, 20)), level, 0, Long.MAX_VALUE);
     }
 
     private static Node createNode(Topology topology)
