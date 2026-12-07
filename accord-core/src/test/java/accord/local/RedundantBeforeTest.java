@@ -30,6 +30,7 @@ import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 
 import accord.api.RoutingKey;
+import accord.impl.IntKey;
 import accord.local.RedundantStatus.SomeStatus;
 import accord.local.RedundantStatus.Property;
 import accord.primitives.Ranges;
@@ -60,6 +61,17 @@ public class RedundantBeforeTest
                 test(rs, 1000, 10, rs.nextInt(2, 10), 1024, rs.nextInt(2, 4), 128 * rs.nextInt(1, 16));
             });
         }
+    }
+
+    @Test
+    public void testWitnessedAtBound()
+    {
+        Ranges ranges = Ranges.of(IntKey.range(0, 100));
+        TxnId bound = new TxnId(1, 10, 0, Txn.Kind.VisibilitySyncPoint, Routable.Domain.Range, TxnId.Cardinality.Any, new Node.Id(1));
+        RedundantBefore redundantBefore = RedundantBefore.create(ranges, bound, SomeStatus.LOCALLY_WITNESSED_ONLY);
+        Assertions.assertThat(redundantBefore.removeWitnessed(bound, ranges)).isEmpty();
+        TxnId after = new TxnId(1, 11, 0, Txn.Kind.VisibilitySyncPoint, Routable.Domain.Range, TxnId.Cardinality.Any, new Node.Id(1));
+        Assertions.assertThat(redundantBefore.removeWitnessed(after, ranges)).isEqualTo(ranges);
     }
 
     static class Unmerged extends RedundantStatus
