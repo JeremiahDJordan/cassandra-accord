@@ -1571,7 +1571,8 @@ public abstract class Command extends MinimalWithConcreteDeps
                 case Apply:
                     if (validate.txnId().is(Write)) Invariants.require(writes != null, "Writes is null %s", validate);
                     else Invariants.require(writes == null, "Writes is not-null %s", validate);
-                    Invariants.require(result != null, "Result is null %s", validate);
+                    // a read whose reads failed is applied without a result
+                    Invariants.require(result != null || validate.txnId().isSomeRead(), "Result is null %s", validate);
                     break;
                 case Abort:
                     Invariants.require(validate.durability().isMaybeInvalidated(), "%s is not invalidated", validate.durability());
