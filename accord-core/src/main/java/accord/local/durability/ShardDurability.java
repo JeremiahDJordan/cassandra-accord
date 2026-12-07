@@ -169,7 +169,20 @@ public class ShardDurability
             nextToIndex = ticks ? 1 : -1;
         }
 
-        void markDefunct()
+        /**
+         * Undoes {@link #markDefunct()} for a scheduler whose shard is back in the topology; false if it has already stopped
+         */
+        synchronized boolean tryReuse()
+        {
+            if (stopped)
+                return false;
+            if (stopping)
+                logger.info("Reusing shard durability scheduler {} for {}", id, shard);
+            stopping = readyToStop = false;
+            return true;
+        }
+
+        synchronized void markDefunct()
         {
             if (stopping)
                 return;
@@ -679,7 +692,7 @@ public class ShardDurability
         for (Shard shard : latestLocal.shards())
         {
             ShardScheduler scheduler = prev.remove(shard.range);
-            if (scheduler == null)
+            if (scheduler == null || !scheduler.tryReuse())
             {
                 scheduler = new ShardScheduler(false);
                 logger.info("Starting shard durability scheduler {} for {}", scheduler.id, shard);
