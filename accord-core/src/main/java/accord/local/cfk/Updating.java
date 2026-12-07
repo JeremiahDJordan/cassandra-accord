@@ -954,6 +954,9 @@ class Updating
         while (toIndex > 0 && txnIds.get(toIndex - 1).epoch() >= cfk.bounds.endEpoch)
             --toIndex;
 
+        // we wait to execute only the transactions that start before this
+        Timestamp includeBefore = waitingTxnId.is(EphemeralRead) ? Timestamp.MAX : command.executeAt();
+
         if (i < toIndex)
         {
             // we may have dependencies that execute after us, but in this case we only wait for them to (transitively) commit
@@ -962,7 +965,6 @@ class Updating
             if (waitingToExecuteIndex > waitingFromIndex)
             {
                 TxnId maxWaiting = txnIds.get(waitingToExecuteIndex - 1);
-                Timestamp includeBefore = waitingTxnId.is(EphemeralRead) ? Timestamp.MAX : command.executeAt();
                 if (maxWaiting.compareTo(includeBefore) >= 0)
                 {
                     waitingToExecuteIndex = txnIds.find(includeBefore);
@@ -1064,12 +1066,13 @@ class Updating
                 if (readyAt != null && cfk.byId.length > 0 && cfk.byId[0].compareTo(readyAt) < 0)
                 {
                     // TODO (required): are there any other edge cases where we fail to propagate an executeAt we no longer know about due to bootstrap?
-                    TxnInfo maxUnreadyApplied = cfk.maxAppliedUnreadyWriteById < 0 ? NO_INFO : cfk.byId[cfk.maxAppliedUnreadyWriteById];
+                    TxnInfo maxUnreadyApplied = cfk.maxAppliedUnreadyWriteById < 0 || cfk.byId[cfk.maxAppliedUnreadyWriteById].compareTo(includeBefore) >= 0
+                                                ? NO_INFO : cfk.byId[cfk.maxAppliedUnreadyWriteById];
                     int ei = 0;
                     while (ei < cfk.byId.length)
                     {
                         TxnInfo txn = cfk.byId[ei];
-                        if (txn.compareTo(readyAt) >= 0)
+                        if (txn.compareTo(readyAt) >= 0 || txn.compareTo(includeBefore) >= 0)
                             break;
 
                         ei++;
@@ -1240,8 +1243,15 @@ class Updating
         Timestamp maxExecutesAt = null;
         int maxi = cfk.indexOf(waitingId);
         if (maxi < 0) maxi = -1 - maxi;
+        TxnId readyAt = cfk.readyAt();
         for (int i = 0 ; i < maxi ; ++i)
-            maxExecutesAt = Timestamp.nonNullOrMax(maxExecutesAt, cfk.byId[i].executeAt);
+        {
+            TxnInfo txn = cfk.byId[i];
+            // before readyAt we only know the outcome of the applied transactions whose execution we manage
+            if (readyAt != null && txn.compareTo(readyAt) < 0 && !(txn.is(APPLIED) && managesExecution(txn) && waitingId.witnesses(txn)))
+                continue;
+            maxExecutesAt = Timestamp.nonNullOrMax(maxExecutesAt, txn.executeAt);
+        }
 
         if (maxExecutesAt == null || maxExecutesAt.compareTo(waitingId) < 0)
             return;
