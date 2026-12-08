@@ -21,6 +21,8 @@ package accord.verify;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.Random;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -28,6 +30,12 @@ import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
 
+import accord.verify.StrictSerializabilityVerifier.Register;
+import accord.verify.StrictSerializabilityVerifier.Step;
+import accord.verify.StrictSerializabilityVerifier.UnknownStepHolder;
+import accord.verify.StrictSerializabilityVerifier.UnknownStepPredecessor;
+
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class StrictSerializabilityVerifierTest
@@ -203,6 +211,189 @@ public class StrictSerializabilityVerifierTest
         new History(2).ws(1, 1).ws(2, 2).r(2).r(1).assertViolation();
         new History(2).ws(1, 1).overlap().ws(2, 2).r(2).r(1).deoverlap().r(2).assertNoViolation();
         new History(2).ws(1, 1).ws(2, 2).r(1).assertViolation();
+    }
+
+    @Test
+    public void blindWritesWithFewReads()
+    {
+        // serial history on three keys: blind writes to keys 0 and 1 together, or to key 2, sometimes after a read of one key
+        int keys = 3;
+        Random random = new Random(1);
+        List<List<Integer>> sequences = new ArrayList<>();
+        for (int key = 0 ; key < keys ; ++key)
+            sequences.add(new ArrayList<>());
+        StrictSerializabilityVerifier verifier = new StrictSerializabilityVerifier("", keys);
+        for (int id = 0 ; id < 100 ; ++id)
+        {
+            verifier.begin();
+            if (random.nextDouble() < 0.14)
+            {
+                int key = random.nextInt(keys);
+                verifier.witnessRead(key, sequences.get(key).stream().mapToInt(Integer::intValue).toArray());
+            }
+            int[] writes = random.nextInt(4) == 0 ? new int[]{ 2 } : new int[]{ 0, 1 };
+            for (int key : writes)
+            {
+                verifier.witnessWrite(key, id);
+                sequences.get(key).add(id);
+            }
+            verifier.apply(id, 2 * id, 2 * id + 1);
+        }
+
+        // every link to a step is the one its successor tracks for that step
+        for (Register register : verifier.registers)
+        {
+            List<Step> steps = new ArrayList<>();
+            for (Step step : register.steps)
+            {
+                if (step != null)
+                    steps.add(step);
+            }
+            steps.add(register.futureWrites);
+            for (UnknownStepHolder holder : register.futureWrites.byWriteValue.values())
+                steps.add(holder.step);
+            for (Step step : steps)
+            {
+                step.forEach(linked -> {
+                    if (linked instanceof UnknownStepPredecessor)
+                    {
+                        Map<Step, UnknownStepPredecessor> tracked = linked.ofStep.unknownStepPredecessors;
+                        assertSame(linked, tracked == null ? null : tracked.get(step));
+                    }
+                    else
+                    {
+                        assertSame(linked, linked.ofStep.maxPredecessors[linked.predecessorKey]);
+                    }
+                });
+            }
+        }
+    }
+
+    @Test
+    public void manyBlindWritesShownByOneRead()
+    {
+        StrictSerializabilityVerifier verifier = new StrictSerializabilityVerifier("", 2);
+        int writes = 100;
+        int[] sequence = new int[writes];
+        for (int id = 1 ; id <= writes ; ++id)
+        {
+            verifier.begin();
+            verifier.witnessWrite(0, id);
+            verifier.witnessWrite(1, id);
+            verifier.apply(id, 2 * id, 2 * id + 1);
+            sequence[id - 1] = id;
+        }
+        verifier.begin();
+        verifier.witnessRead(0, sequence);
+        verifier.apply(writes + 1, 2 * writes + 2, 2 * writes + 3);
+    }
+
+    @Test
+    public void lateWriteBeforeLongChain() throws Throwable
+    {
+        // writes 2..5000 each read all earlier ones and are in flight together; write 1, applied last, precedes them all
+        int writes = 5000;
+        Throwable[] failure = new Throwable[1];
+        Thread thread = new Thread(null, () -> {
+            try
+            {
+                StrictSerializabilityVerifier verifier = new StrictSerializabilityVerifier("", 1);
+                for (int id = 2 ; id <= writes ; ++id)
+                {
+                    int[] sequence = new int[id - 1];
+                    for (int i = 0 ; i < sequence.length ; ++i)
+                        sequence[i] = i + 1;
+                    verifier.begin();
+                    verifier.witnessRead(0, sequence);
+                    verifier.witnessWrite(0, id);
+                    verifier.apply(id, 10, 100000 + id);
+                }
+                verifier.begin();
+                verifier.witnessRead(0, new int[0]);
+                verifier.witnessWrite(0, 1);
+                verifier.apply(1, 50000, 100000 + writes + 1);
+            }
+            catch (Throwable t)
+            {
+                failure[0] = t;
+            }
+        }, "lateWriteBeforeLongChain", 256 << 10);
+        thread.start();
+        thread.join();
+        if (failure[0] != null)
+            throw failure[0];
+    }
+
+    @Test
+    public void blindWritesInOppositeOrders()
+    {
+        // writes 1 and 2 each write keys 0 and 1, and are read in opposite orders on the two keys; write 13 queues
+        // another link at the step index of the one that shows it
+        assertThrows(HistoryViolation.class, () -> fromLog("Witness(start=4, end=9)\n" +
+                                                           "\twrite(pk=0, id=1, success=true)\n" +
+                                                           "\twrite(pk=1, id=1, success=true)\n" +
+                                                           "Witness(start=8, end=10)\n" +
+                                                           "\twrite(pk=0, id=2, success=true)\n" +
+                                                           "\twrite(pk=1, id=2, success=true)\n" +
+                                                           "Witness(start=12, end=14)\n" +
+                                                           "\tread(pk=1, id=3, count=2, seq=[2, 1])\n" +
+                                                           "\twrite(pk=0, id=3, success=true)\n" +
+                                                           "\twrite(pk=1, id=3, success=true)\n" +
+                                                           "Witness(start=16, end=18)\n" +
+                                                           "\tread(pk=2, id=4, count=0, seq=[])\n" +
+                                                           "\twrite(pk=0, id=4, success=true)\n" +
+                                                           "\twrite(pk=1, id=4, success=true)\n" +
+                                                           "Witness(start=52, end=73)\n" +
+                                                           "\tread(pk=2, id=13, count=2, seq=[6, 9])\n" +
+                                                           "\twrite(pk=2, id=13, success=true)\n" +
+                                                           "Witness(start=156, end=163)\n" +
+                                                           "\tread(pk=0, id=39, count=4, seq=[1, 2, 3, 4])\n" +
+                                                           "\twrite(pk=0, id=39, success=true)\n" +
+                                                           "\twrite(pk=1, id=39, success=true)"));
+    }
+
+    @Test
+    public void blindWriteInCycleWithItsReader()
+    {
+        // write 5 reads key 1 = [1] and writes key 2; write 6 reads key 2 without 5, and writes key 1 after [1] without 5 seeing it
+        assertThrows(HistoryViolation.class, () -> fromLog("Witness(start=20, end=40)\n" +
+                                                           "\tread(pk=1, id=5, count=1, seq=[1])\n" +
+                                                           "\twrite(pk=2, id=5, success=true)\n" +
+                                                           "Witness(start=24, end=43)\n" +
+                                                           "\tread(pk=2, id=6, count=0, seq=[])\n" +
+                                                           "\tread(pk=1, id=6, count=1, seq=[1])\n" +
+                                                           "\twrite(pk=0, id=6, success=true)\n" +
+                                                           "\twrite(pk=1, id=6, success=true)"));
+    }
+
+    @Test
+    public void readMissesValuesOfEarlierRead()
+    {
+        // read 4 starts after operation 3 ends, but does not see the value operation 3 read
+        assertThrows(HistoryViolation.class, () -> fromLog("Witness(start=12, end=13)\n" +
+                                                           "\tread(pk=0, id=3, count=1, seq=[0])\n" +
+                                                           "\tread(pk=1, id=3, count=1, seq=[0])\n" +
+                                                           "\twrite(pk=0, id=3, success=true)\n" +
+                                                           "\twrite(pk=1, id=3, success=true)\n" +
+                                                           "Witness(start=16, end=17)\n" +
+                                                           "\tread(pk=0, id=4, count=0, seq=[])"));
+    }
+
+    @Test
+    public void readMissesBlindWritesOfEarlierRead()
+    {
+        // read 9 starts after read 8 ends, but does not see blind writes 5 and 6 that read 8 saw
+        assertThrows(HistoryViolation.class, () -> fromLog("Witness(start=32, end=33)\n" +
+                                                           "\tread(pk=1, id=8, count=6, seq=[1, 2, 4, 5, 6, 7])\n" +
+                                                           "Witness(start=24, end=53)\n" +
+                                                           "\tread(pk=2, id=6, count=0, seq=[])\n" +
+                                                           "\twrite(pk=1, id=6, success=true)\n" +
+                                                           "Witness(start=20, end=55)\n" +
+                                                           "\twrite(pk=0, id=5, success=true)\n" +
+                                                           "\twrite(pk=1, id=5, success=true)\n" +
+                                                           "Witness(start=36, end=75)\n" +
+                                                           "\tread(pk=2, id=9, count=0, seq=[])\n" +
+                                                           "\tread(pk=1, id=9, count=3, seq=[1, 2, 4])"));
     }
 
     private void fromLog(String log)
