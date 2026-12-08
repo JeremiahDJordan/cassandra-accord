@@ -167,7 +167,20 @@ public class ShardDurability
             nextToIndex = ticks ? 1 : -1;
         }
 
-        void markDefunct()
+        /**
+         * Undoes {@link #markDefunct()} for a scheduler whose shard is back in the topology; false if it has already stopped
+         */
+        synchronized boolean tryReuse()
+        {
+            if (stopped)
+                return false;
+            if (stopping)
+                logger.info("Reusing shard durability scheduler {} for {}", id, shard);
+            stopping = readyToStop = false;
+            return true;
+        }
+
+        synchronized void markDefunct()
         {
             if (stopping)
                 return;
@@ -615,19 +628,30 @@ public class ShardDurability
 
         while (true)
         {
-            // TODO (desired): seed the numberOfSplits based on our permanent shardScheduler average?
-            ShardScheduler scheduler = new ShardScheduler(true);
             Topology topology = node.topology().current();
             int i = topology.indexForKey(range.start());
             if (i >= 0 && !range.startInclusive() && range.start().equals(topology.get(i).range.end())) ++i;
             Invariants.require(i < 0 || topology.get(i).range.compareIntersecting(range) == 0);
             Shard shard = i >= 0 ? topology.get(i) : Shard.create(range, ofSorted(node.id()), ofSorted(node.id()));
-            ShardScheduler existing = adhocShardSchedulers.putIfAbsent(shard.range, scheduler);
-            if (existing != null) scheduler = existing;
-            else logger.info("Starting adhoc shard durability scheduler {} for {}", scheduler.id, shard);
-            scheduler.update(shard, 0, false);
-            scheduler.request(request, range.intersection(shard.range));
-            scheduler.markDefunct();
+            ShardScheduler scheduler = adhocShardSchedulers.get(shard.range);
+            if (scheduler != null)
+            {
+                scheduler.update(shard, 0, false);
+                // a scheduler that has stopped refuses the request, but stays registered until its removal runs
+                if (!scheduler.request(request, range.intersection(shard.range)))
+                    scheduler = null;
+            }
+            if (scheduler == null)
+            {
+                // TODO (desired): seed the numberOfSplits based on our permanent shardScheduler average?
+                scheduler = new ShardScheduler(true);
+                logger.info("Starting adhoc shard durability scheduler {} for {}", scheduler.id, shard);
+                scheduler.update(shard, 0, false);
+                // defunct before its first request, so it stops even if that request is already done
+                scheduler.markDefunct();
+                adhocShardSchedulers.put(shard.range, scheduler);
+                scheduler.request(request, range.intersection(shard.range));
+            }
             if (shard.range.contains(range))
                 break;
             range = range.newRange(shard.range.end(), range.end());
@@ -668,7 +692,7 @@ public class ShardDurability
         for (Shard shard : latestLocal.shards())
         {
             ShardScheduler scheduler = prev.remove(shard.range);
-            if (scheduler == null)
+            if (scheduler == null || !scheduler.tryReuse())
             {
                 scheduler = new ShardScheduler(false);
                 logger.info("Starting shard durability scheduler {} for {}", scheduler.id, shard);
