@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
@@ -84,7 +85,10 @@ public class StrictSerializabilityVerifier implements Verifier
      */
     static class MaxPredecessor implements Comparable<MaxPredecessor>
     {
+        private static final AtomicLong nextId = new AtomicLong();
+
         MaxPredecessor prev = this, next = this;
+        final long id = nextId.incrementAndGet();
 
         // the key we are tracking predecessors for
         final int ofKey;
@@ -108,8 +112,9 @@ public class StrictSerializabilityVerifier implements Verifier
         @Override
         public int compareTo(MaxPredecessor that)
         {
-            if (this.ofStep != that.ofStep) return Integer.compare(this.ofStep.ofStepIndex, that.ofStep.ofStepIndex);
-            else return Integer.compare(this.ofKey, that.ofKey);
+            // links must not compare equal, or the refresh queue keeps only one of them, and their order must not
+            // depend on a step index, which changes while they can be queued
+            return Long.compare(this.id, that.id);
         }
 
         /**
@@ -126,6 +131,16 @@ public class StrictSerializabilityVerifier implements Verifier
             push.prev = head;
             head.next = push;
             push.next.prev = push;
+        }
+
+        /**
+         * Unlink this from any list in which it presently resides
+         */
+        void unlink()
+        {
+            next.prev = prev;
+            prev.next = next;
+            prev = next = this;
         }
 
         /**
@@ -188,11 +203,11 @@ public class StrictSerializabilityVerifier implements Verifier
 
             for (Step peer : peers)
             {
+                peer.unknownStepPeers.remove(this);
+                if (peer.unknownStepPeers.isEmpty())
+                    peer.unknownStepPeers = null;
                 if (peer.maxPeers[step.ofKey] < stepIndex)
                 {
-                    peer.unknownStepPeers.remove(this);
-                    if (peer.unknownStepPeers.isEmpty())
-                        peer.unknownStepPeers = null;
                     peer.maxPeers[step.ofKey] = stepIndex;
                     registers[peer.ofKey].onChange(peer);
                 }
@@ -274,6 +289,11 @@ public class StrictSerializabilityVerifier implements Verifier
         void reset()
         {
             Arrays.fill(maxPeers, -1);
+            for (MaxPredecessor maxPredecessor : maxPredecessors)
+            {
+                if (maxPredecessor != null)
+                    maxPredecessor.unlink();
+            }
             Arrays.fill(maxPredecessors, null);
             maxPredecessorWrittenAfter = Integer.MIN_VALUE;
             witnessedUntil = Integer.MIN_VALUE;
@@ -391,16 +411,59 @@ public class StrictSerializabilityVerifier implements Verifier
             return updated;
         }
 
-        boolean receiveKnowledgePhasedPredecessors(Step propagate, StrictSerializabilityVerifier verifier)
+        /**
+         * Make {@code predecessor}, whose step index is known, the max predecessor for its key if it is later
+         */
+        boolean updateMaxPredecessor(Step predecessor)
         {
-            if (unknownStepPredecessors != null && propagate.ofStepIndex < Integer.MAX_VALUE && unknownStepPredecessors.containsKey(propagate))
+            boolean updated = false;
+            // an earlier step of the key can have a later writtenAfter than the max predecessor
+            if (predecessor.writtenAfter > maxPredecessorWrittenAfter)
             {
-                unknownStepPredecessors.remove(propagate);
-                if (unknownStepPredecessors.isEmpty())
-                    unknownStepPredecessors = null;
+                maxPredecessorWrittenAfter = predecessor.writtenAfter;
+                updated = true;
             }
 
+            MaxPredecessor maxPredecessor = maxPredecessor(predecessor.ofKey);
+            Step oldPredecessor = maxPredecessor.predecessorStep;
+            if (oldPredecessor != null && oldPredecessor.ofStepIndex >= predecessor.ofStepIndex)
+                return updated;
+
+            maxPredecessor.predecessorStep = predecessor;
+            predecessor.push(maxPredecessor);
+            return true;
+        }
+
+        boolean receiveKnowledgePhasedPredecessors(Step propagate, StrictSerializabilityVerifier verifier)
+        {
             boolean updated = false;
+            if (unknownStepPredecessors != null && propagate.ofStepIndex < Integer.MAX_VALUE)
+            {
+                UnknownStepPredecessor known = unknownStepPredecessors.remove(propagate);
+                if (known != null)
+                {
+                    // its step index is known, so it is an ordinary predecessor
+                    known.unlink();
+                    if (unknownStepPredecessors.isEmpty())
+                        unknownStepPredecessors = null;
+                    updated = updateMaxPredecessor(propagate);
+                }
+            }
+            // everything that precedes propagate precedes this step, including what was written after propagate's bound
+            if (propagate.maxPredecessorWrittenAfter > maxPredecessorWrittenAfter)
+            {
+                maxPredecessorWrittenAfter = propagate.maxPredecessorWrittenAfter;
+                updated = true;
+            }
+            // a predecessor's earliest write time can rise after it became a predecessor
+            if (propagate.writtenAfter > maxPredecessorWrittenAfter
+                && ((maxPredecessors[propagate.ofKey] != null && maxPredecessors[propagate.ofKey].predecessorStep == propagate)
+                    || (unknownStepPredecessors != null && unknownStepPredecessors.containsKey(propagate))))
+            {
+                maxPredecessorWrittenAfter = propagate.writtenAfter;
+                updated = true;
+            }
+
             for (int key = 0 ; key < maxPredecessors.length ; ++key)
             {
                 MaxPredecessor newMaxPredecessor = propagate.maxPredecessors[key];
@@ -420,16 +483,7 @@ public class StrictSerializabilityVerifier implements Verifier
                 else if (selfPredecessor.ofStepIndex > newMaxPredecessor.predecessorStep.ofStepIndex) newPredecessor = selfPredecessor;
                 else newPredecessor = newMaxPredecessor.predecessorStep;
 
-                MaxPredecessor maxPredecessor = maxPredecessor(key);
-                Step oldPredecessor = maxPredecessor.predecessorStep;
-                if (oldPredecessor == null || oldPredecessor.ofStepIndex < newPredecessor.ofStepIndex)
-                {
-                    maxPredecessor.predecessorStep = newPredecessor;
-                    if (newPredecessor.writtenAfter > maxPredecessorWrittenAfter)
-                        maxPredecessorWrittenAfter = newPredecessor.writtenAfter;
-                    newPredecessor.push(maxPredecessor);
-                    updated = true;
-                }
+                updated |= updateMaxPredecessor(newPredecessor);
             }
 
             if (propagate.ofKey == ofKey && propagate.unknownStepPeers != null)
@@ -449,6 +503,15 @@ public class StrictSerializabilityVerifier implements Verifier
         {
             if (unknownStep.step == this)
                 throw new HistoryViolation(verifier.prefix, ofKey, "Unknown write step on key " + ofKey + " with value " + unknownStep.writeValue + " is reachable from its happens-before relations");
+            if (unknownStep.step.ofStepIndex < Integer.MAX_VALUE)
+            {
+                // its step index is known, so it is an ordinary predecessor; if it is not a later one, this step already
+                // receives its knowledge through its max predecessor for the key
+                if (!updateMaxPredecessor(unknownStep.step))
+                    return false;
+                receiveKnowledgePhasedPredecessors(unknownStep.step, verifier);
+                return true;
+            }
             if (unknownStepPredecessors == null)
                 unknownStepPredecessors = new LinkedHashMap<>();
             if (unknownStepPredecessors.containsKey(unknownStep.step))
@@ -500,17 +563,24 @@ public class StrictSerializabilityVerifier implements Verifier
 
         void newSequence(int[] oldSequence, int[] newSequence)
         {
-            boolean updated = false;
+            // take every write the sequence shows out of the future writes before discovering any of them, so that
+            // they do not propagate to one another as future writes
+            List<UnknownStepHolder> discovered = new ArrayList<>();
+            List<Integer> stepIndexes = new ArrayList<>();
             for (int i = oldSequence.length ; i < newSequence.length ; ++i)
             {
                 UnknownStepHolder unknownStep = byWriteValue.remove(newSequence[i]);
                 if (unknownStep != null)
                 {
-                    updated = true;
-                    unknownStep.discoveredStepIndex(i + 1);
                     byTimestamp.remove(unknownStep.end);
+                    discovered.add(unknownStep);
+                    stepIndexes.add(i + 1);
                 }
             }
+            for (int i = 0 ; i < discovered.size() ; ++i)
+                discovered.get(i).discoveredStepIndex(stepIndexes.get(i));
+
+            boolean updated = !discovered.isEmpty();
             if (updated && byWriteValue.isEmpty())
                 reset();
             else if (updated)
@@ -533,7 +603,10 @@ public class StrictSerializabilityVerifier implements Verifier
         boolean receiveKnowledgePhasedPredecessors(Step propagate, StrictSerializabilityVerifier verifier)
         {
             for (UnknownStepHolder holder : byWriteValue.values())
-                holder.step.receiveKnowledgePhasedPredecessors(propagate, verifier);
+            {
+                if (holder.step.receiveKnowledgePhasedPredecessors(propagate, verifier))
+                    registers[ofKey].onChange(holder.step);
+            }
             return super.receiveKnowledgePhasedPredecessors(propagate, verifier);
         }
 
@@ -660,7 +733,8 @@ public class StrictSerializabilityVerifier implements Verifier
             {
                 step.setSuccessor(steps[i].successor);
                 steps[i].setSuccessor(step);
-                propagateToDirectSuccessor(steps[i], step);
+                if (propagateToDirectSuccessor(steps[i], step))
+                    onChange(step);
             }
             else
             {
@@ -668,7 +742,8 @@ public class StrictSerializabilityVerifier implements Verifier
                 while (++i < steps.length && steps[i] == null) {}
                 Step successor = i < steps.length ? steps[i] : futureWrites;
                 step.setSuccessor(successor);
-                propagateToDirectSuccessor(step, successor);
+                if (propagateToDirectSuccessor(step, successor))
+                    onChange(successor);
             }
         }
 
@@ -697,7 +772,10 @@ public class StrictSerializabilityVerifier implements Verifier
                 onChange(step);
         }
 
-        private void propagateToDirectSuccessor(Step predecessor, Step successor)
+        /**
+         * @return true if {@code successor} changed
+         */
+        private boolean propagateToDirectSuccessor(Step predecessor, Step successor)
         {
             boolean updated = successor.receiveKnowledgePhasedPredecessors(predecessor, StrictSerializabilityVerifier.this);
             if (predecessor.witnessedUntil > successor.writtenAfter)
@@ -705,8 +783,7 @@ public class StrictSerializabilityVerifier implements Verifier
                 successor.writtenAfter = predecessor.witnessedUntil;
                 updated = true;
             }
-            if (updated)
-                onChange(successor);
+            return updated;
         }
 
         private void propagateToSuccessor(Step propagate, Step successor)
@@ -717,26 +794,32 @@ public class StrictSerializabilityVerifier implements Verifier
 
         void onChange(Step step)
         {
-            if (step.maxPredecessor(key).predecessorStep != null && step.maxPredecessor(key).predecessorStep.ofStepIndex >= step.ofStepIndex)
-                throw new HistoryViolation(prefix, key, "Cycle detected on key " + prefix + ":" + key + ", step " + step.ofStepIndex + " " + Arrays.toString(Arrays.copyOf(sequence, step.ofStepIndex)));
-
-            if (step.writtenBefore < step.writtenAfter)
-                throw new HistoryViolation(prefix, key, String.format("%s:%d: timestamp inconsistency, step %d. %s", prefix, key, step.ofStepIndex, step));
-
-            if (step.maxPredecessorWrittenAfter > step.writtenBefore)
-                throw new HistoryViolation(prefix, key, prefix + ":" + key + " must have been written prior to its maximum predecessor in real-time order on step " + step.ofStepIndex);
-
-            // refresh all successors (those where we're their max predecessor)
-            step.forEach(refresh::add);
-            if (step.successor != null)
-                propagateToDirectSuccessor(step, step.successor);
-            if (step.onChange != null)
+            // follows the chain of direct successors in a loop, as it can be as long as the history
+            while (true)
             {
-                // prevent reentrancy
-                Runnable run = step.onChange;
-                step.onChange = null;
-                run.run();
-                step.onChange = run;
+                if (step.maxPredecessor(key).predecessorStep != null && step.maxPredecessor(key).predecessorStep.ofStepIndex >= step.ofStepIndex)
+                    throw new HistoryViolation(prefix, key, "Cycle detected on key " + prefix + ":" + key + ", step " + step.ofStepIndex + " " + Arrays.toString(Arrays.copyOf(sequence, step.ofStepIndex)));
+
+                if (step.writtenBefore < step.writtenAfter)
+                    throw new HistoryViolation(prefix, key, String.format("%s:%d: timestamp inconsistency, step %d. %s", prefix, key, step.ofStepIndex, step));
+
+                if (step.maxPredecessorWrittenAfter > step.writtenBefore)
+                    throw new HistoryViolation(prefix, key, prefix + ":" + key + " must have been written prior to its maximum predecessor in real-time order on step " + step.ofStepIndex);
+
+                // refresh all successors (those where we're their max predecessor)
+                step.forEach(refresh::add);
+                if (step.onChange != null)
+                {
+                    // prevent reentrancy
+                    Runnable run = step.onChange;
+                    step.onChange = null;
+                    run.run();
+                    step.onChange = run;
+                }
+                Step successor = step.successor;
+                if (successor == null || !propagateToDirectSuccessor(step, successor))
+                    return;
+                step = successor;
             }
         }
 
