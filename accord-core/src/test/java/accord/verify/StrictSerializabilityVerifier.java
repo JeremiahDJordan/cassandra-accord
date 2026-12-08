@@ -393,9 +393,11 @@ public class StrictSerializabilityVerifier implements Verifier
 
         boolean receiveKnowledgePhasedPredecessors(Step propagate, StrictSerializabilityVerifier verifier)
         {
+            verifier.countWork();
             if (unknownStepPredecessors != null && propagate.ofStepIndex < Integer.MAX_VALUE && unknownStepPredecessors.containsKey(propagate))
             {
                 unknownStepPredecessors.remove(propagate);
+                --verifier.unknownStepLinks;
                 if (unknownStepPredecessors.isEmpty())
                     unknownStepPredecessors = null;
             }
@@ -447,6 +449,7 @@ public class StrictSerializabilityVerifier implements Verifier
 
         boolean receiveUnknownStepPredecessor(UnknownStepHolder unknownStep, StrictSerializabilityVerifier verifier)
         {
+            verifier.countWork();
             if (unknownStep.step == this)
                 throw new HistoryViolation(verifier.prefix, ofKey, "Unknown write step on key " + ofKey + " with value " + unknownStep.writeValue + " is reachable from its happens-before relations");
             if (unknownStepPredecessors == null)
@@ -456,6 +459,7 @@ public class StrictSerializabilityVerifier implements Verifier
             UnknownStepPredecessor predecessor = new UnknownStepPredecessor(this, unknownStep);
             unknownStep.step.push(predecessor);
             unknownStepPredecessors.put(unknownStep.step, predecessor);
+            ++verifier.unknownStepLinks;
             receiveKnowledgePhasedPredecessors(unknownStep.step, verifier);
             return true;
         }
@@ -752,8 +756,16 @@ public class StrictSerializabilityVerifier implements Verifier
         }
     }
 
+    // propagation calls one apply may make for each step and unknown step link; histories that verify normally need a few
+    private static final int WORK_PER_ENTRY = 1000000000;
+
     final int keyCount;
     final Register[] registers;
+    int unknownStepLinks;
+    // the work done by the current apply, and what its budget was derived from
+    long work, workBudget;
+    int budgetSteps, budgetLinks;
+    Object applying;
 
     // TODO (low priority): use another intrusive list or intrusive tree
     final TreeSet<MaxPredecessor> refresh = new TreeSet<>();
@@ -852,6 +864,14 @@ public class StrictSerializabilityVerifier implements Verifier
      */
     public void apply(Object description, int start, int end)
     {
+        budgetSteps = 0;
+        for (Register register : registers)
+            budgetSteps += register.sequence.length + register.futureWrites.byWriteValue.size();
+        budgetLinks = unknownStepLinks;
+        work = 0;
+        workBudget = (long) WORK_PER_ENTRY * (budgetSteps + budgetLinks + 1);
+        applying = description;
+
         boolean hasUnknownSteps = false;
         for (int k = 0; k < bufReads.length ; ++k)
         {
@@ -883,6 +903,13 @@ public class StrictSerializabilityVerifier implements Verifier
         }
 
         refreshTransitive();
+    }
+
+    void countWork()
+    {
+        if (++work > workBudget)
+            throw illegalState("Verifier work budget exceeded applying %s: more than %d propagation calls for %d steps and %d unknown step links",
+                               applying, workBudget, budgetSteps, budgetLinks);
     }
 
     private void refreshTransitive()
