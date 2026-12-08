@@ -457,6 +457,7 @@ public class StrictSerializabilityVerifier implements Verifier
             if (unknownStepPredecessors.containsKey(unknownStep.step))
                 return false;
             UnknownStepPredecessor predecessor = new UnknownStepPredecessor(this, unknownStep);
+            ++verifier.probeAllocs;
             unknownStep.step.push(predecessor);
             unknownStepPredecessors.put(unknownStep.step, predecessor);
             ++verifier.unknownStepLinks;
@@ -762,6 +763,7 @@ public class StrictSerializabilityVerifier implements Verifier
     final int keyCount;
     final Register[] registers;
     int unknownStepLinks;
+    long probeAllocs;
     // the work done by the current apply, and what its budget was derived from
     long work, workBudget;
     int budgetSteps, budgetLinks;
@@ -903,6 +905,9 @@ public class StrictSerializabilityVerifier implements Verifier
         }
 
         refreshTransitive();
+        long entries = budgetSteps + budgetLinks + 1;
+        if (work > 100 * entries)
+            logger.warn("CI-ONLY verifier work {} applying {}: ratio {} steps {} links {} allocs {} stale {}", work, description, work / entries, budgetSteps, budgetLinks, probeAllocs, probeAllocs - unknownStepLinks);
     }
 
     void countWork()
