@@ -18,6 +18,7 @@
 
 package accord.verify;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -37,6 +38,7 @@ import accord.verify.StrictSerializabilityVerifier.UnknownStepPredecessor;
 
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 public class StrictSerializabilityVerifierTest
 {
@@ -286,6 +288,43 @@ public class StrictSerializabilityVerifierTest
         verifier.begin();
         verifier.witnessRead(0, sequence);
         verifier.apply(writes + 1, 2 * writes + 2, 2 * writes + 3);
+    }
+
+    @Test
+    public void blindWritesOfManyKeysInOneOperation()
+    {
+        int keys = 13;
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+            StrictSerializabilityVerifier verifier = new StrictSerializabilityVerifier("", keys);
+            verifier.begin();
+            for (int key = 0 ; key < keys ; ++key)
+                verifier.witnessWrite(key, 1);
+            verifier.apply(1, 1, 2);
+        });
+    }
+
+    @Test
+    public void readOfBlindWritesOfManyKeys()
+    {
+        // 200 operations each blind write 9 keys, then one reads them on key 0 and writes all 9 keys
+        int keys = 9, writes = 200;
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+            StrictSerializabilityVerifier verifier = new StrictSerializabilityVerifier("", keys);
+            int[] sequence = new int[writes];
+            for (int id = 1 ; id <= writes ; ++id)
+            {
+                verifier.begin();
+                for (int key = 0 ; key < keys ; ++key)
+                    verifier.witnessWrite(key, id);
+                verifier.apply(id, 2 * id, 2 * id + 1);
+                sequence[id - 1] = id;
+            }
+            verifier.begin();
+            verifier.witnessRead(0, sequence);
+            for (int key = 0 ; key < keys ; ++key)
+                verifier.witnessWrite(key, writes + 1);
+            verifier.apply(writes + 1, 2 * writes + 2, 2 * writes + 3);
+        });
     }
 
     @Test
