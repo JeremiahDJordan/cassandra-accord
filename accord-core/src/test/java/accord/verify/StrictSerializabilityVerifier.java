@@ -226,7 +226,14 @@ public class StrictSerializabilityVerifier implements Verifier
         public void run()
         {
             for (Step peer : peers)
+            {
+                // the operation's other steps are this holder's peers too, so the peer's own holder would only visit
+                // them again, in every order
+                Runnable run = peer.onChange;
+                peer.onChange = null;
                 registers[peer.ofKey].onChange(peer);
+                peer.onChange = run;
+            }
         }
     }
 
