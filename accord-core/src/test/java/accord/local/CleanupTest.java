@@ -20,8 +20,13 @@ package accord.local;
 
 import org.junit.jupiter.api.Test;
 
+import accord.api.Result.PersistableResult;
+import accord.impl.CommandChange;
+import accord.impl.CommandChange.Field;
 import accord.local.RedundantStatus.SomeStatus;
 import accord.primitives.FullKeyRoute;
+import accord.primitives.Keys;
+import accord.primitives.PartialDeps;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.Routable;
@@ -31,10 +36,12 @@ import accord.primitives.Status.Durability;
 import accord.primitives.Timestamp;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
+import accord.primitives.Writes;
 import org.assertj.core.api.Assertions;
 
 import static accord.impl.IntKey.range;
 import static accord.impl.IntKey.routing;
+import static accord.impl.mock.MockStore.RESULT;
 import static accord.local.Cleanup.Input.FULL;
 import static accord.local.Cleanup.Input.PARTIAL;
 import static accord.local.RedundantStatus.SomeStatus.GC_BEFORE_AND_LOCALLY_DURABLE;
@@ -134,6 +141,58 @@ public class CleanupTest
         Assertions.assertThatThrownBy(() -> cleanup(FULL, redundantBefore, SaveStatus.PreAccepted))
                   .isInstanceOf(LogFaultException.class);
         Assertions.assertThat(cleanup(FULL, redundantBefore, SaveStatus.Stable)).isEqualTo(Cleanup.NO);
+    }
+
+    @Test
+    public void partialCleanupRetainsOutcomeUntilUniversallyDurable()
+    {
+        // executes after the GC bound, so a key may still wait on it; the later entry has no participants to tell
+        Timestamp executeAt = Timestamp.fromValues(1, 250, new Node.Id(1));
+        Writes writes = new Writes(TXN_ID, executeAt, Keys.EMPTY, null);
+        RedundantBefore redundantBefore = bounds(GC_BEFORE_AND_LOCALLY_DURABLE, GC_BEFORE_AND_LOCALLY_DURABLE);
+        DurableBefore quorum = DurableBefore.create(Ranges.of(LEFT, RIGHT), ABOVE, TxnId.NONE);
+
+        Record earlier = new Record(PARTICIPANTS, SaveStatus.PreApplied, executeAt, writes, RESULT);
+        Record later = new Record(null, SaveStatus.Applied, executeAt, null, null);
+        later.maybeCleanup(true, PARTIAL, redundantBefore, quorum);
+
+        Record merged = new Record(null, null, null, null, null);
+        merged.fillInMissingOrCleanup(false, later);
+        merged.fillInMissingOrCleanup(false, earlier);
+        merged.maybeCleanup(true, FULL, redundantBefore, quorum);
+        Command command = merged.construct(redundantBefore);
+        Assertions.assertThat(command.saveStatus()).isEqualTo(SaveStatus.TruncatedApplyWithOutcome);
+        Assertions.assertThat(command.writes()).isEqualTo(writes);
+        Assertions.assertThat(command.result()).isEqualTo(RESULT);
+
+        DurableBefore universal = DurableBefore.create(Ranges.of(LEFT, RIGHT), ABOVE, ABOVE);
+        Assertions.assertThat(merged.shouldCleanup(FULL, redundantBefore, universal)).isGreaterThan(Cleanup.TRUNCATE_WITH_OUTCOME);
+    }
+
+    private static class Record extends CommandChange.Builder
+    {
+        Record(StoreParticipants participants, SaveStatus saveStatus, Timestamp executeAt, Writes writes, PersistableResult result)
+        {
+            super(TXN_ID);
+            this.participants = set(Field.PARTICIPANTS, participants);
+            this.saveStatus = set(Field.SAVE_STATUS, saveStatus);
+            this.executeAt = set(Field.EXECUTE_AT, executeAt);
+            this.writes = set(Field.WRITES, writes);
+            this.result = set(Field.RESULT, result);
+        }
+
+        private <T> T set(Field field, T value)
+        {
+            if (value != null)
+                flags = CommandChange.setChanged(field, flags);
+            return value;
+        }
+
+        @Override
+        public PartialDeps partialDeps()
+        {
+            return (PartialDeps) partialDeps;
+        }
     }
 
     private static SomeStatus with(SomeStatus a, SomeStatus b)
