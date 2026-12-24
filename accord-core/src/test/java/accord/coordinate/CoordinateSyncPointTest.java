@@ -18,6 +18,7 @@
 
 package accord.coordinate;
 
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import accord.Utils;
@@ -41,6 +42,7 @@ import accord.primitives.PartialDeps;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.Routable;
+import accord.primitives.SyncPoint;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.topology.Topologies;
@@ -58,6 +60,7 @@ class CoordinateSyncPointTest
 {
     static final Node.Id N1 = new Node.Id(1);
     static final Node.Id N2 = new Node.Id(2);
+    static final Node.Id N3 = new Node.Id(3);
     static final SortedArrayList<Node.Id> ALL = new SortedArrayList(new Node.Id[] { N1, N2 });
 
     @Test
@@ -97,6 +100,25 @@ class CoordinateSyncPointTest
 
         n1.topology().onEpochClosed(Ranges.single(removed), t2.epoch());
         awaitApplied(n1, removed);
+    }
+
+    @Test
+    void replicasLearnQuorumDurabilityWithReplicaDown() throws Throwable
+    {
+        try (MockCluster cluster = MockCluster.builder().nodes(3).replication(3).build())
+        {
+            cluster.networkFilter.isolate(N3);
+            Node n1 = cluster.get(N1);
+            Ranges ranges = n1.topology().current().ranges();
+            SyncPoint syncPoint = AsyncChainUtils.getUninterruptibly(CoordinateSyncPoint.exclusive(n1, ranges));
+            AsyncChainUtils.getUninterruptibly(ExecuteSyncPoint.coordinate(n1, syncPoint, 1).onDone());
+
+            for (Node node : cluster.nodes(1, 2))
+                Utils.spinUntilSuccess(() -> Assertions.assertTrue(node.durableBefore().minEntry(ranges).quorum.compareTo(syncPoint.syncId) >= 0));
+
+            for (Node node : cluster.nodes(1, 2))
+                Assertions.assertTrue(node.durableBefore().minEntry(ranges).universal.compareTo(syncPoint.syncId) < 0);
+        }
     }
 
     private static TxnId awaitApplied(Node node, Range removed)

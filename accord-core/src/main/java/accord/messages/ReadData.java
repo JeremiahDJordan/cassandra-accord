@@ -266,10 +266,7 @@ public abstract class ReadData extends AbstractRequest<Participants<?>, ReadData
 
     protected CommitOrReadNack refuseInternal(SafeCommandStore safeStore)
     {
-        synchronized (this)
-        {
-            updateUnavailable(safeStore.ranges().allAt(executeAtEpoch));
-        }
+        updateUnavailable(safeStore.ranges().allAt(executeAtEpoch));
         return null;
     }
 
@@ -498,7 +495,12 @@ public abstract class ReadData extends AbstractRequest<Participants<?>, ReadData
 
     static Ranges unavailable(SafeCommandStore safeStore, Command command)
     {
-        return unavailable(command.txnId(), command.executeAtIfKnown(), command.route(), safeStore.ranges(), safeStore.safeToReadAt());
+        return unavailable(safeStore, command, Long.MIN_VALUE);
+    }
+
+    static Ranges unavailable(SafeCommandStore safeStore, Command command, long maxEpoch)
+    {
+        return unavailable(command.txnId(), command.executeAtIfKnown(), maxEpoch, command.route(), safeStore.ranges(), safeStore.safeToReadAt());
     }
 
     Ranges unavailable(CommandStore unsafeStore)
@@ -508,6 +510,12 @@ public abstract class ReadData extends AbstractRequest<Participants<?>, ReadData
     }
 
     public static Ranges unavailable(TxnId txnId, Timestamp executeAt, Participants<?> scope, CommandStores.RangesForEpoch ranges, NavigableMap<Timestamp, Ranges> safeToReadAt)
+    {
+        return unavailable(txnId, executeAt, Long.MIN_VALUE, scope, ranges, safeToReadAt);
+    }
+
+    // maxEpoch: the last epoch we are answering for, if later than executeAt; includes any ranges we have gained by then
+    public static Ranges unavailable(TxnId txnId, Timestamp executeAt, long maxEpoch, Participants<?> scope, CommandStores.RangesForEpoch ranges, NavigableMap<Timestamp, Ranges> safeToReadAt)
     {
         // note: syncpoints and ephemeral reads simply consume the latest information (whatever it is),
         //  which is represented by the latest possible safeToRead entry (which is only updated on successful bootstrap)
@@ -521,7 +529,7 @@ public abstract class ReadData extends AbstractRequest<Participants<?>, ReadData
         }
         Timestamp readAt = txnId.awaitsOnlyDeps() ? Timestamp.MAX : executeAt;
         Ranges safeToRead = safeToReadAt.lowerEntry(readAt).getValue();
-        Ranges reads = ranges.allAt(executeAt);
+        Ranges reads = ranges.allBetween(executeAt.epoch(), Math.max(maxEpoch, executeAt.epoch()));
         Ranges unsafeToRead = reads.without(safeToRead);
         if (unsafeToRead.size() > scope.size())
             unsafeToRead = unsafeToRead.intersecting(scope, Minimal);
@@ -639,7 +647,7 @@ public abstract class ReadData extends AbstractRequest<Participants<?>, ReadData
         cleanup(onOneSuccessInternal(storeId, newUnavailable));
     }
 
-    private void updateUnavailable(@Nullable Ranges newUnavailable)
+    synchronized void updateUnavailable(@Nullable Ranges newUnavailable)
     {
         if (newUnavailable != null && !newUnavailable.isEmpty())
         {

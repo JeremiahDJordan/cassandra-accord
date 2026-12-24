@@ -569,7 +569,7 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
         RedundantBefore addOnCommandStoreDurable = RedundantBefore.create(ranges, txnIdWithFlags, LOCALLY_DURABLE_TO_COMMAND_STORE_ONLY);
         dataStore.ensureDurable(this, ranges, addOnDataStoreDurable, 0);
         ensureDurable(ranges, addOnCommandStoreDurable);
-        Ranges unavailable = unavailable(txnId, txnIdWithFlags, ranges, safeStore.ranges(), safeStore.safeToReadAt());
+        Ranges unavailable = unavailable(txnId, txnIdWithFlags, Long.MAX_VALUE, ranges, safeStore.ranges(), safeStore.safeToReadAt());
         SortedArrayList<Node.Id> onlySelf = SortedArrayList.ofSorted(node.id());
         node.durability().report(new DurabilityResult(txnId, ranges.without(unavailable), new DurabilityLevel(Self, NoRemote, UnknownReadable, onlySelf), onlySelf, SortedArrayList.empty(), null));
     }
