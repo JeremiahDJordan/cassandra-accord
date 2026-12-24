@@ -218,6 +218,10 @@ public class ExecuteSyncPoint extends AbstractCoordination<Route<Range>, Durabil
 
     private void maybeReportQuorums()
     {
+        // some of the replicas we have counted don't own the range in a later epoch that we must also execute in
+        if (retryInFutureEpoch > tracker.topologies().currentEpoch())
+            return;
+
         if (!reportedQuorum)
         {
             if (tracker.hasQuorumSuccess())
