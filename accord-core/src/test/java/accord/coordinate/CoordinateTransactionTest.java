@@ -19,21 +19,29 @@
 package accord.coordinate;
 
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 
 import org.junit.jupiter.api.Test;
 
+import accord.api.AsyncExecutor;
 import accord.api.LocalListeners;
 import accord.api.Result;
 import accord.impl.mock.MockCluster;
 import accord.impl.mock.MockStore;
+import accord.impl.mock.Network;
+import accord.impl.mock.SimpleMessageSink;
 import accord.local.Node;
 import accord.local.SafeCommand;
 import accord.local.SafeCommandStore;
+import accord.messages.Accept;
+import accord.messages.Callback;
+import accord.messages.Request;
 import accord.primitives.Keys;
 import accord.primitives.Ranges;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
+import accord.utils.async.Cancellable;
 
 import static accord.Utils.id;
 import static accord.Utils.ids;
@@ -153,6 +161,40 @@ public class CoordinateTransactionTest
             TxnId txnId1 = coordinate(node, 100, keys(50, 350, 550));
             TxnId txnId2 = coordinate(node, 150, keys(250, 350, 450));
             TxnId txnId3 = coordinate(node, 125, keys(50, 60, 70, 80, 350, 550));
+        }
+    }
+
+    @Test
+    void slowPathWithUnresponsiveReplicaTest() throws Throwable
+    {
+        try (MockCluster cluster = MockCluster.builder().nodes(3).replication(3).messageSink(UnresponsiveToAccept::new).build())
+        {
+            Node node = cluster.get(1);
+            Keys keys = keys(10);
+            coordinate(node, 1000000, keys);
+
+            // conflicts with the later transaction, so must propose a later executeAt
+            TxnId txnId = node.nextTxnIdWithDefaultFlags(keys, Write, Key);
+            Result result = getUninterruptibly(CoordinateTransaction.coordinate(node, txnId, writeTxn(keys)), 10, TimeUnit.SECONDS);
+            assertEquals(MockStore.RESULT, result);
+        }
+    }
+
+    // node 3 never responds to Accept, and is reported as slow once the others have had time to respond
+    private static class UnresponsiveToAccept extends SimpleMessageSink
+    {
+        UnresponsiveToAccept(Node.Id node, Network network)
+        {
+            super(node, network);
+        }
+
+        @Override
+        public Cancellable send(Node.Id to, Request request, int attempt, AsyncExecutor executor, Callback callback)
+        {
+            if (!(request instanceof Accept) || !to.equals(id(3)))
+                return super.send(to, request, attempt, executor, callback);
+
+            return ((MockCluster) network).get(node).scheduler().once(() -> callback.onSlow(to), 500, TimeUnit.MILLISECONDS);
         }
     }
 
