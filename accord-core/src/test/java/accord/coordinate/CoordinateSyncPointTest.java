@@ -18,6 +18,10 @@
 
 package accord.coordinate;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -55,12 +59,16 @@ import org.mockito.Mockito;
 import org.mockito.invocation.InvocationOnMock;
 
 import static accord.coordinate.CoordinationAdapter.Adapters.exclusiveSyncPoint;
+import static accord.local.durability.DurabilityService.SyncLocal.NoLocal;
+import static accord.local.durability.DurabilityService.SyncReadable.UnknownReadable;
+import static accord.local.durability.DurabilityService.SyncRemote.Quorum;
 
 class CoordinateSyncPointTest
 {
     static final Node.Id N1 = new Node.Id(1);
     static final Node.Id N2 = new Node.Id(2);
     static final Node.Id N3 = new Node.Id(3);
+    static final Node.Id N4 = new Node.Id(4);
     static final SortedArrayList<Node.Id> ALL = new SortedArrayList(new Node.Id[] { N1, N2 });
 
     @Test
@@ -119,6 +127,43 @@ class CoordinateSyncPointTest
             for (Node node : cluster.nodes(1, 2))
                 Assertions.assertTrue(node.durableBefore().minEntry(ranges).universal.compareTo(syncPoint.syncId) < 0);
         }
+    }
+
+    @Test
+    void noInterimQuorumOnceLaterEpochIsRequested()
+    {
+        Range range = IntKey.range(0, 100);
+        Topology t1 = new Topology(1, Utils.shard(range, new SortedArrayList<>(new Node.Id[] { N1, N2, N3 })));
+        Topology t2 = new Topology(2, Utils.shard(range, new SortedArrayList<>(new Node.Id[] { N1, N3, N4 })));
+
+        // a dependency executes in t2: N1 has applied the sync point, N2 must also execute it in t2, N3 responds last
+        List<Runnable> pending = new ArrayList<>();
+        MessageSink messaging = happyPathMessaging();
+        Mockito.doAnswer(args -> {
+            Node.Id to = args.getArgument(0);
+            WaitUntilApplied request = args.getArgument(1);
+            if (to.equals(N2) && request.executeAtEpoch == t1.epoch()) onSuccess(args, new ReadData.ReadOkWithFutureEpoch(null, null, t2.epoch()));
+            else pending.add(() -> onSuccess(args, new ReadData.ReadOk(null, null, 0)));
+            return null;
+        }).when(messaging).send(Mockito.any(), Mockito.any(WaitUntilApplied.class), Mockito.any(), Mockito.any());
+
+        Node n1 = Utils.createNode(N1, t1, messaging, new MockCluster.Clock(0), new TestAgent.RethrowAgent());
+        n1.topology().reportTopology(t2);
+
+        TxnId txnId = new TxnId(1, n1.now(), 0, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, N1);
+        SyncPoint syncPoint = AsyncChainUtils.getUnchecked(CoordinateSyncPoint.exclusive(n1, txnId, Ranges.single(range)));
+        AsyncResult<?> sync = n1.durability().sync("test", Txn.Kind.ExclusiveSyncPoint, txnId, Ranges.single(range), null, null, NoLocal, Quorum, UnknownReadable, 1, TimeUnit.HOURS);
+        ExecuteSyncPoint.coordinate(n1, syncPoint, 1);
+        Assertions.assertFalse(sync.isDone());
+
+        // ends the execution in t1, and starts the one up to t2
+        pending.remove(0).run();
+        Assertions.assertFalse(pending.isEmpty());
+        Assertions.assertFalse(sync.isDone());
+
+        while (!pending.isEmpty())
+            pending.remove(0).run();
+        Assertions.assertTrue(sync.isSuccess());
     }
 
     private static TxnId awaitApplied(Node node, Range removed)
