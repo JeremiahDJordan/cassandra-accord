@@ -119,7 +119,7 @@ public class ShardDurability
         long lastStartedAtMicros;
         long cycleStartedAtMicros;
         DurableBefore.Entry cycleMin = DurableBefore.Entry.NONE;
-        int retries;
+        int retries, successesSinceTimeout;
 
         Cancellable scheduled;
 
@@ -326,8 +326,13 @@ public class ShardDurability
         {
             if (retries > 0)
                 --retries;
-            else if (currentSplits > maxSplits)
-                currentSplits = Math.max(maxSplits, (int)(currentSplits * 0.9));
+
+            // try larger ranges only once a whole shard's worth has succeeded, as each attempt that is too large has to time out
+            if (++successesSinceTimeout >= currentSplits && currentSplits > cycleLength)
+            {
+                currentSplits = Math.max(cycleLength, (currentSplits + 1) / 2);
+                successesSinceTimeout = 0;
+            }
         }
 
         synchronized void retry(Ranges ranges)
@@ -336,6 +341,7 @@ public class ShardDurability
                 return;
 
             ++retries;
+            successesSinceTimeout = 0;
             if (currentSplits < maxSplits)
             {
                 currentSplits = Math.min(currentSplits * 2, maxSplits);
