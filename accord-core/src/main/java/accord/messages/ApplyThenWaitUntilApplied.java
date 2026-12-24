@@ -59,9 +59,9 @@ public class ApplyThenWaitUntilApplied extends WaitUntilApplied
     @SuppressWarnings("unused")
     public static class SerializerSupport
     {
-        public static ApplyThenWaitUntilApplied create(TxnId txnId, Participants<?> readScope, long minEpoch, Timestamp executeAt, FullRoute<?> route, PartialTxn txn, PartialDeps deps, Writes writes, PersistableResult result)
+        public static ApplyThenWaitUntilApplied create(TxnId txnId, Participants<?> readScope, long minEpoch, Timestamp executeAt, long executeAtEpoch, FullRoute<?> route, PartialTxn txn, PartialDeps deps, Writes writes, PersistableResult result)
         {
-            return new ApplyThenWaitUntilApplied(txnId, readScope, minEpoch, executeAt, route, txn, deps, writes, result);
+            return new ApplyThenWaitUntilApplied(txnId, readScope, minEpoch, executeAt, executeAtEpoch, route, txn, deps, writes, result);
         }
     }
 
@@ -90,9 +90,9 @@ public class ApplyThenWaitUntilApplied extends WaitUntilApplied
         this.result = result;
     }
 
-    protected ApplyThenWaitUntilApplied(TxnId txnId, Participants<?> readScope, long minEpoch, Timestamp executeAt, FullRoute<?> route, PartialTxn txn, PartialDeps deps, Writes writes, PersistableResult result)
+    protected ApplyThenWaitUntilApplied(TxnId txnId, Participants<?> readScope, long minEpoch, Timestamp executeAt, long executeAtEpoch, FullRoute<?> route, PartialTxn txn, PartialDeps deps, Writes writes, PersistableResult result)
     {
-        super(txnId, readScope, minEpoch, executeAt, executeAt.epoch());
+        super(txnId, readScope, minEpoch, executeAt, executeAtEpoch);
         this.route = route;
         this.partialTxn = txn;
         this.deps = deps;
