@@ -157,6 +157,12 @@ abstract class Propose<R> extends AbstractCoordination<FullRoute<?>, R, AcceptRe
         }
     }
 
+    @Override
+    void onSlowResponseInternal(Id from)
+    {
+        if (tracker.recordDelayed(from) == Success)
+            onAccepted();
+    }
 
     void onAccepted()
     {
