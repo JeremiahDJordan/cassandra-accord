@@ -42,14 +42,16 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
         return NoChange;
     };
 
-    private static final ShardOutcome<DurabilityTracker> NewSuccessAndQuorum = (t, i) -> {
-        --t.waitingOnQuorum;
-        return Success.apply(t, i);
+    // a failed shard does not finish the tracker, as the replicas of the other shards may still respond
+    private static final ShardOutcome<DurabilityTracker> ShardDone = (t, i) -> {
+        if (Success.apply(t, i) == NoChange)
+            return NoChange;
+        return t.hasFailed() ? Fail : Success;
     };
 
-    private static final ShardOutcome<DurabilityTracker> NewFailAndQuorum = (t, i) -> {
+    private static final ShardOutcome<DurabilityTracker> ShardDoneAndQuorum = (t, i) -> {
         --t.waitingOnQuorum;
-        return Fail.apply(t, i);
+        return ShardDone.apply(t, i);
     };
 
     public static class DurabilityShardTracker extends ShardTracker
@@ -95,7 +97,6 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
             return onResponse(including.size() == shard.slowQuorumSize);
         }
 
-        // return true iff hasFailed()
         public ShardOutcome<? super DurabilityTracker> onFailure(Node.Id from)
         {
             return onResponse(false);
@@ -105,8 +106,7 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
         {
             if (--waitingOn > 0)
                 return newQuorum ? NewQuorum : NoChange;
-            return hasSucceeded() ? newQuorum ? NewSuccessAndQuorum : Success
-                                  : newQuorum ? NewFailAndQuorum : Fail;
+            return newQuorum ? ShardDoneAndQuorum : ShardDone;
         }
 
         public boolean hasSucceeded()
@@ -176,7 +176,7 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
         return recordResponse(this, node, DurabilityShardTracker::onSuccess, node);
     }
 
-    // return true iff hasFailed()
+    // returns Failed only once every shard has all of its responses
     public RequestStatus recordFailure(Node.Id node)
     {
         return recordResponse(this, node, DurabilityShardTracker::onFailure, node);

@@ -56,6 +56,12 @@ public class TrackerReconcilerTest
         test(10000, InvalidationTrackerReconciler::new);
     }
 
+    @Test
+    public void testDurabilityTracker()
+    {
+        test(10000, DurabilityTrackerReconciler::new);
+    }
+
     static <ST extends ShardTracker, T extends AbstractTracker<ST>, E extends Enum<E>>
     void test(int count, BiFunction<RandomSource, Topologies, ? extends TrackerReconciler<ST, T, E>> constructor)
     {
