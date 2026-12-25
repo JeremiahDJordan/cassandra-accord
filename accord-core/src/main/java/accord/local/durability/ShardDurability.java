@@ -35,6 +35,8 @@ import org.slf4j.LoggerFactory;
 import accord.api.Scheduler.Scheduled;
 import accord.coordinate.CoordinateSyncPoint;
 import accord.coordinate.CoordinationFailed;
+import accord.coordinate.Invalidated;
+import accord.coordinate.Preempted;
 import accord.local.DurableBefore;
 import accord.local.Node;
 import accord.local.ShardDistributor;
@@ -335,14 +337,17 @@ public class ShardDurability
             }
         }
 
-        synchronized void retry(Ranges ranges)
+        synchronized void retry(Ranges ranges, Throwable failure)
         {
             if (stopped)
                 return;
 
             ++retries;
-            successesSinceTimeout = 0;
-            if (currentSplits < maxSplits)
+            // smaller ranges can help after a timeout, but not if we were preempted by another coordinator or our id was rejected
+            boolean collision = failure instanceof Preempted || failure instanceof Invalidated;
+            if (!collision)
+                successesSinceTimeout = 0;
+            if (!collision && currentSplits < maxSplits)
             {
                 currentSplits = Math.min(currentSplits * 2, maxSplits);
                 logger.info("Increased numberOfSplits to {} for shard {}", currentSplits, shard.range);
@@ -399,7 +404,7 @@ public class ShardDurability
                             )))
                             .begin((success, fail) -> {
                                 scheduled = null;
-                                if (fail != null) retry(ranges);
+                                if (fail != null) retry(ranges, fail);
                                 else success(success, ranges);
                             });
         }

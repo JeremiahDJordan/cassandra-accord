@@ -54,6 +54,7 @@ import accord.primitives.PartialDeps;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.Routable;
+import accord.primitives.Timestamp;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.topology.Topology;
@@ -72,7 +73,7 @@ public class ShardDurabilitySplitsTest
 {
     private static final Range RANGE = IntKey.range(0, 6400);
 
-    private enum Outcome { SUCCESS, TIMEOUT }
+    private enum Outcome { SUCCESS, TIMEOUT, PREEMPTED, REJECTED }
 
     @Test
     public void rangesGrowAgainAfterTimeouts() throws Exception
@@ -96,6 +97,16 @@ public class ShardDurabilitySplitsTest
         });
         // three until the size is found, and then one for each time that larger ranges are tried
         Assertions.assertTrue(timeouts.get() > 3 && timeouts.get() <= 3 + requests, () -> timeouts + " timeouts: " + sizes);
+    }
+
+    @Test
+    public void rangesStayTheSameAfterCollisions() throws Exception
+    {
+        for (Outcome collision : new Outcome[] { Outcome.PREEMPTED, Outcome.REJECTED })
+        {
+            List<Integer> sizes = sync(1, (i, size) -> i % 2 == 0 ? collision : Outcome.SUCCESS);
+            Assertions.assertEquals(Collections.nCopies(sizes.size(), 800), sizes, collision::toString);
+        }
     }
 
     /**
@@ -133,7 +144,13 @@ public class ShardDurabilitySplitsTest
                     executor.execute(() -> callback.onFailure(to, Timeout.unsafeTimeout(null, null)));
                     return null;
                 }
-                reply = new PreAccept.PreAcceptOk(preAccept.txnId, preAccept.txnId, PartialDeps.NONE, ExecuteFlags.none());
+                Timestamp witnessedAt = outcome == Outcome.REJECTED ? preAccept.txnId.asRejected() : preAccept.txnId;
+                reply = outcome == Outcome.PREEMPTED ? PreAccept.PreAcceptNack.INSTANCE
+                                                     : new PreAccept.PreAcceptOk(preAccept.txnId, witnessedAt, PartialDeps.NONE, ExecuteFlags.none());
+            }
+            else if (request instanceof Accept.NotAccept)
+            {
+                reply = new Accept.AcceptReply(((Accept.NotAccept) request).scope, PartialDeps.NONE);
             }
             else if (request instanceof Accept)
             {
