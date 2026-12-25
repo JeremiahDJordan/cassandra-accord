@@ -235,7 +235,7 @@ public class ProtocolModifiers
         {
             Invariants.require(dataStoreDetectsFutureReads || (fastWriteExecution != MAY_BYPASS_SAFESTORE && fastReadExecution != MAY_BYPASS_SAFESTORE), "MAY_BYPASS_SAFESTORE is only permitted when dataStoreDetectsFutureReads");
             Invariants.require(permitCoordinatorLocalExecution || (!permittedFastPaths.contains(PrivilegedCoordinatorWithDeps) && !permittedFastPaths.contains(PrivilegedCoordinatorWithoutDeps)), "Privileged coordinator optimisations require coordinator local execution");
-            Invariants.require(replicaExecution != ReplicaExecution.ALL || dataStoreDetectsFutureReads, "ReplicaExecution.ALL requires that the data store can detect future reads, as it does not validate the command state after a read, and so the read may race with its own write");
+            Invariants.require(replicaExecution != ReplicaExecution.ALL || dataStoreDetectsFutureReads, "ReplicaExecution.ALL is only permitted when dataStoreDetectsFutureReads");
         }
     }
 
