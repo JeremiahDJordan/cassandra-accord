@@ -144,7 +144,8 @@ public abstract class FetchCoordinator extends AbstractSimpleCoordination<Route<
     private Ranges remaining;
     private Ranges success = Ranges.EMPTY;
     private Ranges needed;
-    private int inflight;
+    // failed on every replica that we could contact
+    private Ranges exhausted = Ranges.EMPTY;
 
     protected FetchCoordinator(Node node, ExclusiveAsyncExecutor executor, Ranges ranges, TxnId atLeast, SortedArrayList<Node.Id> readable, FetchRanges fetchRanges) throws TopologyException
     {
@@ -203,25 +204,35 @@ public abstract class FetchCoordinator extends AbstractSimpleCoordination<Route<
 
     private void trySendMore()
     {
-        needed = trySendMore(states, needed);
-        if (needed.isEmpty())
+        Ranges newlyExhausted = trySendMore(states, needed);
+        needed = Ranges.EMPTY;
+        if (!newlyExhausted.isEmpty())
         {
-            if (success.containsAll(remaining))
-            {
-                setDone();
-                onDone(success, failures);
-            }
-            return;
+            exhausted = exhausted.with(newlyExhausted);
+            exhausted(newlyExhausted);
         }
+        maybeFinish();
+    }
 
-        exhausted(needed);
-        if (inflight > 0)
+    private void maybeFinish()
+    {
+        if (isDone() || !success.with(exhausted).containsAll(remaining))
             return;
 
-        // some portion of the range is completely unavailable
         setDone();
-        failures = FailureAccumulator.fail(node.agent(), failures, null, null, needed);
-        onDone(success, failures);
+        onDone(success, exhausted.isEmpty() ? null : FailureAccumulator.fail(node.agent(), failures, null, null, exhausted));
+    }
+
+    /**
+     * Finish without waiting for the ranges that are in flight
+     */
+    protected void finishOnFailure(Throwable failure)
+    {
+        if (isDone())
+            return;
+
+        setDone();
+        onDone(success, FailureAccumulator.append(failures, failure));
     }
 
     protected void exhausted(Ranges exhausted)
@@ -233,6 +244,8 @@ public abstract class FetchCoordinator extends AbstractSimpleCoordination<Route<
     {
         needed = needed.without(abort);
         remaining = remaining.without(abort);
+        exhausted = exhausted.without(abort);
+        maybeFinish();
     }
 
     // this method can be completely overridden by an implementing class, which may simply call contact()
@@ -245,8 +258,6 @@ public abstract class FetchCoordinator extends AbstractSimpleCoordination<Route<
             Ranges contact = state.uncontacted.slice(needed, Minimal);
             if (contact.isEmpty())
                 continue;
-            if (state.inflight.isEmpty())
-                ++inflight;
             state.contact(contact);
             contact(state.id, contact);
             needed = needed.without(contact);
@@ -281,16 +292,10 @@ public abstract class FetchCoordinator extends AbstractSimpleCoordination<Route<
             return;
 
         state.successful(ranges);
-        if (state.inflight.isEmpty())
-            --inflight;
-
         fetchRanges.fetched(ranges);
         success = success.with(ranges);
-        if (success.containsAll(this.ranges))
-        {
-            setDone();
-            onDone(success, null);
-        }
+        exhausted = exhausted.without(ranges);
+        maybeFinish();
     }
 
     protected void slow(Node.Id to, Ranges ranges)
@@ -317,9 +322,6 @@ public abstract class FetchCoordinator extends AbstractSimpleCoordination<Route<
 
         Ranges waitingOn = state.waitingOn(ranges);
         state.unsuccessful(ranges);
-        if (state.inflight.isEmpty())
-            --inflight;
-
         retry(waitingOn);
     }
 
@@ -347,9 +349,6 @@ public abstract class FetchCoordinator extends AbstractSimpleCoordination<Route<
         failures = FailureAccumulator.append(failures, failure);
 
         State state = stateMap.get(to);
-
-        if (!state.inflight.isEmpty())
-            --inflight;
         Invariants.require(!state.waitingOn.intersects(success));
         needed = needed.with(state.waitingOn.slice(remaining, Minimal));
         // TODO (desired): we don't need to fail all requests to this node, just the one we have a failure response for

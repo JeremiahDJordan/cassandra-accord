@@ -74,7 +74,7 @@ public abstract class AbstractFetchCoordinator extends FetchCoordinator
         @Override
         public void abort(Ranges abort)
         {
-            coordinator.abort(abort);
+            coordinator.executor.execute(() -> coordinator.abort(abort));
         }
     }
 
@@ -192,8 +192,8 @@ public abstract class AbstractFetchCoordinator extends FetchCoordinator
     @Override
     protected void onDone(Ranges success, Throwable failure)
     {
-        if (failure != null || success.isEmpty()) result.setFailure(failure);
-        else if (persisting.isEmpty()) result.setSuccess(Ranges.EMPTY);
+        if (failure != null) result.setFailure(failure);
+        else if (success.isEmpty() || persisting.isEmpty()) result.setSuccess(Ranges.EMPTY);
         else AsyncResults.reduce(persisting, (a, b) -> null)
                         .invoke((s, f) -> {
                             if (f == null) result.setSuccess(ranges);

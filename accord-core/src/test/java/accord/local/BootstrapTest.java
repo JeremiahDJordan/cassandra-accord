@@ -18,13 +18,18 @@
 
 package accord.local;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import accord.api.DataStore;
 import accord.api.MessageSink;
 import accord.impl.IntKey;
 import accord.impl.TestAgent;
@@ -50,33 +55,85 @@ public class BootstrapTest
     private static final Ranges FIRST = Ranges.of(IntKey.range(0, 100));
     private static final Ranges SECOND = Ranges.of(IntKey.range(100, 200));
 
+    private Node node;
+    private CommandStore store;
+
+    @BeforeEach
+    public void before()
+    {
+        MockCluster.Clock clock = new MockCluster.Clock(100);
+        node = createNode(id(1), topology(1, shard(FIRST.get(0), idList(1, 2)), shard(SECOND.get(0), idList(1, 2))), Mockito.mock(MessageSink.class), clock,
+                          new TestAgent(clock), new ShardDistributor.EvenSplit<>(1, ignore -> new IntKey.Splitter()));
+        store = node.commandStores().all()[0];
+    }
+
+    @AfterEach
+    public void after()
+    {
+        ((ThreadPoolScheduler) node.scheduler()).stop();
+        node.shutdown();
+    }
+
     @Test
     public void rangeIsNotSafeToReadByTheBoundOfAnother()
     {
-        MockCluster.Clock clock = new MockCluster.Clock(100);
-        Node node = createNode(id(1), topology(1, shard(FIRST.get(0), idList(1, 2)), shard(SECOND.get(0), idList(1, 2))), Mockito.mock(MessageSink.class), clock,
-                               new TestAgent(clock), new ShardDistributor.EvenSplit<>(1, ignore -> new IntKey.Splitter()));
-        try
-        {
-            CommandStore store = node.commandStores().all()[0];
-            DurabilityResults ready = DurabilityResults.of(FIRST, txnId(10), null).merge(DurabilityResults.of(SECOND, txnId(20), null));
-            Bootstrap.Attempt attempt = new Bootstrap(node, store, 1, FIRST.with(SECOND), BootstrapReason.GAIN_OWNERSHIP).new Attempt(FIRST.with(SECOND), 0, ready);
+        Bootstrap.Attempt attempt = bootstrap().new Attempt(FIRST.with(SECOND), 0, ready());
 
-            // the first range has been bootstrapped again since, between the two bounds
-            TreeMap<TxnId, Ranges> bounds = new TreeMap<>(Map.of(txnId(15), FIRST, txnId(20), SECOND));
-            AsyncChainUtils.awaitUninterruptibly(store.chain((Empty) () -> "Test", safeStore -> { store.markBootstrapping(safeStore, bounds); }));
-            AsyncChainUtils.awaitUninterruptibly(attempt.markSafeToRead(FIRST.with(SECOND), txnId(12)).chain());
+        // the first range has been bootstrapped again since, between the two bounds
+        TreeMap<TxnId, Ranges> bounds = new TreeMap<>(Map.of(txnId(15), FIRST, txnId(20), SECOND));
+        AsyncChainUtils.awaitUninterruptibly(store.chain((Empty) () -> "Test", safeStore -> { store.markBootstrapping(safeStore, bounds); }));
+        AsyncChainUtils.awaitUninterruptibly(attempt.markSafeToRead(FIRST.with(SECOND), txnId(12)).chain());
 
-            Ranges safeToRead = Ranges.EMPTY;
-            for (Map.Entry<Timestamp, Ranges> e : store.unsafeGetSafeToRead().entrySet())
-                safeToRead = safeToRead.with(e.getValue());
-            Assertions.assertEquals(SECOND, safeToRead);
-        }
-        finally
+        Ranges safeToRead = Ranges.EMPTY;
+        for (Map.Entry<Timestamp, Ranges> e : store.unsafeGetSafeToRead().entrySet())
+            safeToRead = safeToRead.with(e.getValue());
+        Assertions.assertEquals(SECOND, safeToRead);
+    }
+
+    @Test
+    public void rangeIsNotFetchedIfItIsLostBeforeTheFetchStarts()
+    {
+        List<Ranges> fetches = new ArrayList<>();
+        Bootstrap bootstrap = bootstrap();
+        Bootstrap.Attempt attempt = bootstrap.new Attempt(FIRST.with(SECOND), 0, ready())
         {
-            ((ThreadPoolScheduler) node.scheduler()).stop();
-            node.shutdown();
-        }
+            @Override
+            public DataStore.StartingRangeFetch starting(Ranges ranges)
+            {
+                fetches.add(ranges);
+                return super.starting(ranges);
+            }
+        };
+        bootstrap.inProgress.add(attempt);
+
+        // the fetch runs once this task has finished
+        AsyncChainUtils.awaitUninterruptibly(store.chain((Empty) () -> "Test", safeStore -> {
+            attempt.start(safeStore);
+            bootstrap.invalidate(FIRST);
+        }));
+        Assertions.assertEquals(List.of(SECOND), fetches);
+        Assertions.assertTrue(bootstrap.reads.isSuccess());
+    }
+
+    @Test
+    public void completesIfEachAttemptLosesItsRanges()
+    {
+        Bootstrap bootstrap = bootstrap();
+        bootstrap.inProgress.add(bootstrap.new Attempt(FIRST, 0, ready()));
+        bootstrap.inProgress.add(bootstrap.new Attempt(SECOND, 0, ready()));
+        bootstrap.invalidate(FIRST.with(SECOND));
+        Assertions.assertTrue(bootstrap.inProgress.isEmpty());
+        Assertions.assertTrue(bootstrap.reads.isSuccess());
+    }
+
+    private Bootstrap bootstrap()
+    {
+        return new Bootstrap(node, store, 1, FIRST.with(SECOND), BootstrapReason.GAIN_OWNERSHIP);
+    }
+
+    private static DurabilityResults ready()
+    {
+        return DurabilityResults.of(FIRST, txnId(10), null).merge(DurabilityResults.of(SECOND, txnId(20), null));
     }
 
     private static TxnId txnId(long hlc)

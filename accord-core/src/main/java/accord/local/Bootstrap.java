@@ -119,15 +119,16 @@ class Bootstrap
         //  so that e.g. Cassandra can prefer ranges that minimise anticompaction
         private AsyncChain<?> fetch(TxnId txnId, ByIdEntry e)
         {
-            Ranges ranges;
-            synchronized (this)
-            {
-                ranges = e.ranges.slice(valid, Minimal);
-            }
-            if (ranges.isEmpty())
-                return AsyncChains.success(Ranges.EMPTY);
-
             return commandStore.chain((Empty)() -> "Submit Fetch of " + e, safeStore -> {
+                // ranges are also invalidated by the command store, so none can be lost before currentFetch is set
+                Ranges ranges;
+                synchronized (this)
+                {
+                    ranges = e.ranges.slice(valid, Minimal);
+                }
+                if (ranges.isEmpty())
+                    return AsyncResults.success(Ranges.EMPTY);
+
                 FetchResult fetch = safeStore.dataStore().fetch(node, safeStore, ranges, txnId, e.readable, this, kind);
                 synchronized (this)
                 {
