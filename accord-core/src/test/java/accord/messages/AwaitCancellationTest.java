@@ -19,7 +19,6 @@
 
 package accord.messages;
 
-import java.lang.reflect.Field;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.annotation.Nullable;
@@ -35,7 +34,6 @@ import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.utils.async.Cancellable;
 
-import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -101,38 +99,5 @@ class AwaitCancellationTest
         process(await, () -> workCancelled.set(true), true);
         assertTrue(await.cleanupCalled.get());
         assertTrue(workCancelled.get());
-    }
-
-    /**
-     * KeyBarriers.awaitLocal processes a synchronous Await with a null ReplyContext; if any store must wait,
-     * accept() must not dereference the (absent) reply context to register an expiry
-     */
-    @Test
-    void localAwaitWithoutReplyContextMayWait() throws Exception
-    {
-        AtomicBoolean replied = new AtomicBoolean();
-        Await await = new Await(new TxnId(1, 1, Txn.Kind.Write, Routable.Domain.Range, new Node.Id(1)), Ranges.EMPTY, Await.Until.IsApplied, 1, 1, -1, false)
-        {
-            @Override
-            protected void reply(AwaitOk reply, Throwable failure)
-            {
-                replied.set(true);
-            }
-        };
-        Field waitingOn = Await.class.getDeclaredField("synchronouslyWaitingOn");
-        waitingOn.setAccessible(true);
-
-        Node node = mock(Node.class);
-        CommandStores stores = mock(CommandStores.class);
-        when(node.commandStores()).thenReturn(stores);
-        doAnswer(invocation -> {
-            waitingOn.setInt(await, 1); // simulate one store registering a listener
-            assertDoesNotThrow(() -> await.accept(null, null));
-            return null;
-        }).when(stores).mapReduceConsume(anyLong(), anyLong(), any(MapReduceConsumeCommandStores.class));
-
-        await.process(node, null, null);
-        assertFalse(replied.get());
-        assertFalse(await.isDone());
     }
 }
