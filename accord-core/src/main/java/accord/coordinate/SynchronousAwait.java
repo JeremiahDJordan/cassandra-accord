@@ -91,7 +91,8 @@ public class SynchronousAwait extends AbstractCoordination<Participants<?>, Bool
     @Override
     public void onSuccessInternal(Node.Id from, int fromIndex, Await.AwaitOk reply)
     {
-        RequestStatus status = tracker.recordSuccess(from);
+        // a replica that can't answer for the participants doesn't know whether the condition is met
+        RequestStatus status = reply == Await.AwaitOk.Unavailable ? tracker.recordFailure(from) : tracker.recordSuccess(from);
         if (status != RequestStatus.NoChange)
             onDone(status);
     }
