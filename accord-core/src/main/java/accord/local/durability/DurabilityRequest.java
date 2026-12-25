@@ -237,7 +237,7 @@ public class DurabilityRequest
             return false;
 
         this.achieved = newAchieved;
-        this.success = this.success.merge(DurabilityResults.of(newAchieved, syncId, durability.readable));
+        this.success = this.success.merge(DurabilityResults.of(success, syncId, durability.readable));
         if (e != null) logger.info("{}: Successfully achieved durability for {} requested by {}. Remaining: {}.", syncId, ranges, this, ranges.without(this.achieved));
         else if (logger.isDebugEnabled()) logger.debug("{}: partially satisfies {}. Remaining: {}.", syncId, this, ranges.without(this.achieved));
         return this.achieved.containsAll(ranges);

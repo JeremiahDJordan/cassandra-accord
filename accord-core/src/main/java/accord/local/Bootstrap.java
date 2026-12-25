@@ -101,13 +101,16 @@ class Bootstrap
             fetch(ready.byTxnId()).begin(this);
         }
 
-        private AsyncChain<?> fetch(Map<TxnId, ByIdEntry> entries)
+        private AsyncChain<?> fetch(Map<TxnId, List<ByIdEntry>> entries)
         {
             AsyncChain<?> chain = null;
-            for (Map.Entry<TxnId, ByIdEntry> e : entries.entrySet())
+            for (Map.Entry<TxnId, List<ByIdEntry>> e : entries.entrySet())
             {
-                if (chain == null) chain = fetch(e.getKey(), e.getValue());
-                else chain = chain.flatMap(ranges -> fetch(e.getKey(), e.getValue()));
+                for (ByIdEntry entry : e.getValue())
+                {
+                    if (chain == null) chain = fetch(e.getKey(), entry);
+                    else chain = chain.flatMap(ranges -> fetch(e.getKey(), entry));
+                }
             }
             return chain != null ? chain : AsyncChains.success(null);
         }
@@ -116,15 +119,16 @@ class Bootstrap
         //  so that e.g. Cassandra can prefer ranges that minimise anticompaction
         private AsyncChain<?> fetch(TxnId txnId, ByIdEntry e)
         {
-            Ranges ranges;
-            synchronized (this)
-            {
-                ranges = e.ranges.slice(valid, Minimal);
-            }
-            if (ranges.isEmpty())
-                return AsyncChains.success(Ranges.EMPTY);
-
             return commandStore.chain((Empty)() -> "Submit Fetch of " + e, safeStore -> {
+                // ranges are also invalidated by the command store, so none can be lost before currentFetch is set
+                Ranges ranges;
+                synchronized (this)
+                {
+                    ranges = e.ranges.slice(valid, Minimal);
+                }
+                if (ranges.isEmpty())
+                    return AsyncResults.success(Ranges.EMPTY);
+
                 FetchResult fetch = safeStore.dataStore().fetch(node, safeStore, ranges, txnId, e.readable, this, kind);
                 synchronized (this)
                 {
@@ -157,9 +161,11 @@ class Bootstrap
             for (Map.Entry<TxnId, Ranges> e : ready.rangesByTxnId().entrySet())
             {
                 TxnId bound = e.getKey();
-                results.add(commandStore.markSafeToRead(bound, TxnId.max(bound, safeToReadAt), ranges));
+                Ranges slice = ranges.slice(e.getValue(), Minimal);
+                if (!slice.isEmpty())
+                    results.add(commandStore.markSafeToRead(bound, TxnId.max(bound, safeToReadAt), slice));
             }
-            return AsyncResults.reduce(results, Reduce.toNull());
+            return results.isEmpty() ? AsyncResults.success(null) : AsyncResults.reduce(results, Reduce.toNull());
         }
 
         @Override

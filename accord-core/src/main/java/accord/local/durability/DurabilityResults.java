@@ -18,7 +18,10 @@
 
 package accord.local.durability;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.NavigableMap;
+import java.util.Objects;
 import java.util.TreeMap;
 
 import javax.annotation.Nullable;
@@ -79,11 +82,6 @@ public class DurabilityResults extends ReducingRangeMap<DurabilityResults.Entry>
             this.readable = readable;
         }
 
-        ByIdEntry merge(ByIdEntry that)
-        {
-            return new ByIdEntry(this.ranges.with(that.ranges), SortedArrayList.intersection(this.readable, that.readable));
-        }
-
         @Override
         public String toString()
         {
@@ -92,7 +90,7 @@ public class DurabilityResults extends ReducingRangeMap<DurabilityResults.Entry>
     }
 
     static final DurabilityResults EMPTY = new DurabilityResults();
-    private volatile NavigableMap<TxnId, ByIdEntry> byTxnId;
+    private volatile NavigableMap<TxnId, List<ByIdEntry>> byTxnId;
 
     private DurabilityResults()
     {
@@ -105,19 +103,41 @@ public class DurabilityResults extends ReducingRangeMap<DurabilityResults.Entry>
 
     public NavigableMap<TxnId, Ranges> rangesByTxnId()
     {
-        return Maps.transformValues(byTxnId(), e -> e.ranges);
+        return Maps.transformValues(byTxnId(), entries -> {
+            Ranges ranges = Ranges.EMPTY;
+            for (ByIdEntry e : entries)
+                ranges = ranges.with(e.ranges);
+            return ranges;
+        });
     }
 
-    public NavigableMap<TxnId, ByIdEntry> byTxnId()
+    /**
+     * A sync point can be reported in parts, with different replicas to read from; each has its own entry
+     */
+    public NavigableMap<TxnId, List<ByIdEntry>> byTxnId()
     {
         if (byTxnId == null)
         {
             byTxnId = foldlWithBounds((e, map, start, end) -> {
-                map.merge(e.txnId, new ByIdEntry(Ranges.of(Range.of(start, end)), e.readable), ByIdEntry::merge);
+                add(map.computeIfAbsent(e.txnId, ignore -> new ArrayList<>(1)), new ByIdEntry(Ranges.of(Range.of(start, end)), e.readable));
                 return map;
             }, new TreeMap<>());
         }
         return byTxnId;
+    }
+
+    private static void add(List<ByIdEntry> entries, ByIdEntry add)
+    {
+        for (int i = 0 ; i < entries.size() ; ++i)
+        {
+            ByIdEntry entry = entries.get(i);
+            if (Objects.equals(entry.readable, add.readable))
+            {
+                entries.set(i, new ByIdEntry(entry.ranges.with(add.ranges), entry.readable));
+                return;
+            }
+        }
+        entries.add(add);
     }
 
     public DurabilityResults merge(DurabilityResults that)

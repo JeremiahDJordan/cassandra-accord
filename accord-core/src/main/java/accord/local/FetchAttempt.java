@@ -48,6 +48,18 @@ abstract class FetchAttempt implements DataStore.FetchRanges, BiConsumer<Object,
         }
     }
 
+    private static class Mark
+    {
+        final Ranges ranges;
+        final Timestamp safeToReadAt;
+
+        Mark(Ranges ranges, Timestamp safeToReadAt)
+        {
+            this.ranges = ranges;
+            this.safeToReadAt = safeToReadAt;
+        }
+    }
+
     final DeterministicIdentitySet<UnsafeToRead> unsafeToReads = new DeterministicIdentitySet<>();
     ReducingRangeMap<Timestamp> safeToReadAts;
 
@@ -58,6 +70,7 @@ abstract class FetchAttempt implements DataStore.FetchRanges, BiConsumer<Object,
      * valid: the ranges we are still meant to fetch - i.e. excluding those that have been invalidated or marked failed
      */
     Ranges valid, fetched = Ranges.EMPTY, fetchedAndSafeToRead = Ranges.EMPTY;
+    private Ranges marking = Ranges.EMPTY; // fetched, and submitted to be marked as safe to read
     boolean fetchCompleted;
     boolean completed; // we have finished fetching all the data we are able to, but we may still have in-flight fetches
     Throwable fetchOutcome;
@@ -83,9 +96,8 @@ abstract class FetchAttempt implements DataStore.FetchRanges, BiConsumer<Object,
             abort = currentFetch;
             // only cancel the outer future if we have no more ranges to fetch
             cancel = valid.isEmpty() ? this.cancel : null;
-            if (fetched.containsAll(valid))
-                maybeComplete();
         }
+        maybeComplete();
         // if we have started the fetch, ask it not to fetch these ranges
         if (abort != null)
             abort.abort(invalidate);
@@ -102,19 +114,23 @@ abstract class FetchAttempt implements DataStore.FetchRanges, BiConsumer<Object,
      * dependencies have all applied
      */
     @Override
-    public synchronized DataStore.StartingRangeFetch starting(Ranges ranges)
+    public DataStore.StartingRangeFetch starting(Ranges ranges)
     {
-        if (!valid.containsAll(ranges))
-            throw new IllegalArgumentException();
-
-        // mark all ranges unsafe to read
-        // TODO (desired): if we have some ranges as safeToRead then we should really invalidate them immediately and not wait to execute under commandStore;
-        //   could use synchronized to manage updates to these collections
-        markUnsafeToRead(ranges);
-
         // find any pre-existing states we may overlap with, mark both as overlaps, and add ourselves to the collection
         UnsafeToRead newState = new UnsafeToRead(ranges);
-        unsafeToReads.add(newState);
+        Ranges markUnsafe;
+        synchronized (this)
+        {
+            unsafeToReads.add(newState);
+            // must be marked again once we have started
+            marking = marking.without(ranges);
+            markUnsafe = ranges.slice(valid, Minimal);
+        }
+
+        // mark all ranges unsafe to read, except those that were invalidated before the fetch has started
+        // TODO (desired): if we have some ranges as safeToRead then we should really invalidate them immediately and not wait to execute under commandStore;
+        //   could use synchronized to manage updates to these collections
+        markUnsafeToRead(markUnsafe);
 
         return new DataStore.StartingRangeFetch()
         {
@@ -136,6 +152,7 @@ abstract class FetchAttempt implements DataStore.FetchRanges, BiConsumer<Object,
     private void started(UnsafeToRead state, @Nonnull Timestamp maxAppliedLessOrEqualTo)
     {
         Invariants.require(maxAppliedLessOrEqualTo != null);
+        List<Mark> marks;
         synchronized (this)
         {
             if (!unsafeToReads.remove(state))
@@ -143,17 +160,22 @@ abstract class FetchAttempt implements DataStore.FetchRanges, BiConsumer<Object,
 
             Timestamp safeToReadAt = maxAppliedLessOrEqualTo.next();
             safeToReadAts = ReducingRangeMap.add(safeToReadAts, state.ranges, safeToReadAt, Timestamp::mergeMax);
-            maybeComplete(state.ranges);
+            marks = selectMarks(state.ranges);
         }
+        submit(marks);
     }
 
     // starting cancelled, can just unlink and make sure we invoke onDone on any we may have interfered with
-    private synchronized void cancel(UnsafeToRead state)
+    private void cancel(UnsafeToRead state)
     {
-        if (!unsafeToReads.remove(state))
-            throw illegalState("Tried to cancel starting a fetch that had already started");
-
-        maybeComplete(state.ranges);
+        List<Mark> marks;
+        synchronized (this)
+        {
+            if (!unsafeToReads.remove(state))
+                throw illegalState("Tried to cancel starting a fetch that had already started");
+            marks = selectMarks(state.ranges);
+        }
+        submit(marks);
     }
 
     // incomplete fetch cancelled, do we need to do anything?
@@ -165,13 +187,20 @@ abstract class FetchAttempt implements DataStore.FetchRanges, BiConsumer<Object,
     }
 
     @Override
-    public synchronized void fetched(Ranges ranges)
+    public void fetched(Ranges ranges)
     {
         if (ranges.isEmpty())
             return;
 
-        fetched = fetched.with(ranges);
-        maybeComplete(ranges);
+        List<Mark> marks;
+        synchronized (this)
+        {
+            if (completed)
+                return;
+            fetched = fetched.with(ranges);
+            marks = selectMarks(ranges);
+        }
+        submit(marks);
     }
 
     @Override
@@ -203,37 +232,56 @@ abstract class FetchAttempt implements DataStore.FetchRanges, BiConsumer<Object,
      * Completed successfully or abandoned, we simply process successfully bootstrapped ranges that intersect
      * with this safe-to-read boundary operation, and look to see if there remain newer operations in flight
      * for those ranges; if not, they're done.
+     *
+     * Must be invoked together with the update of our state, and the result submitted after releasing our monitor.
      */
-    protected synchronized void maybeComplete(Ranges ranges)
+    private List<Mark> selectMarks(Ranges ranges)
     {
-        Ranges newDone = fetched.slice(ranges.without(fetchedAndSafeToRead), Minimal);
-        if (newDone.isEmpty())
-            return;
-
+        Ranges newDone = fetched.slice(ranges.without(fetchedAndSafeToRead).without(marking), Minimal).slice(valid, Minimal);
         for (UnsafeToRead unsafeToRead : unsafeToReads)
             newDone = newDone.without(unsafeToRead.ranges);
 
+        List<Mark> marks = new ArrayList<>();
         if (newDone.isEmpty())
-            return;
+            return marks;
 
+        marking = marking.with(newDone);
         final Ranges safeToRead = newDone;
-        List<AsyncResult<Void>> marking = new ArrayList<>();
         safeToReadAts.foldlWithInputAndBounds(newDone, (safeToReadAt, v, start, end, i, j) -> {
-            Ranges mark = safeToRead.slice(Ranges.of(start.rangeFactory().newRange(start, end)), Minimal);
-            marking.add(markSafeToRead(mark, safeToReadAt));
+            marks.add(new Mark(safeToRead.slice(Ranges.of(start.rangeFactory().newRange(start, end)), Minimal), safeToReadAt));
             return v;
         }, null);
+        return marks;
+    }
 
-        AsyncResults.allOf(marking).invoke((success, fail) -> {
-            if (fail != null) fail(ranges, fail);
-            else
+    /**
+     * Must not be invoked while holding our monitor. The command store needs it to invalidate ranges, and can hold what we
+     * need to submit the marks or to complete (its executor, or the monitor of our owner).
+     */
+    private void submit(List<Mark> marks)
+    {
+        if (marks.isEmpty())
+            return;
+
+        Ranges submitted = Ranges.EMPTY;
+        List<AsyncResult<Void>> results = new ArrayList<>(marks.size());
+        for (Mark mark : marks)
+        {
+            submitted = submitted.with(mark.ranges);
+            results.add(markSafeToRead(mark.ranges, mark.safeToReadAt));
+        }
+
+        final Ranges ranges = submitted;
+        AsyncResults.allOf(results).invoke((success, fail) -> {
+            synchronized (this)
             {
-                synchronized (this)
-                {
-                    fetchedAndSafeToRead = fetchedAndSafeToRead.with(safeToRead.slice(valid, Minimal));
-                    maybeComplete();
-                }
+                if (fail == null)
+                    fetchedAndSafeToRead = fetchedAndSafeToRead.with(ranges.slice(marking, Minimal).slice(valid, Minimal));
+                marking = marking.without(ranges);
             }
+            if (fail != null)
+                fail(ranges, fail);
+            maybeComplete();
         });
     }
 
@@ -266,7 +314,7 @@ abstract class FetchAttempt implements DataStore.FetchRanges, BiConsumer<Object,
             if (completed)
                 return;
 
-            if (!fetchedAndSafeToRead.containsAll(fetchCompleted ? fetched : valid))
+            if (!fetchedAndSafeToRead.containsAll(fetchCompleted ? fetched.slice(valid, Minimal) : valid))
                 return;
 
             // normalise fetched and fetchedAndSafeToRead against remaining valid ranges before completion
