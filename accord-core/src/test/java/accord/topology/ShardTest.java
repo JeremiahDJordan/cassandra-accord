@@ -182,6 +182,33 @@ public class ShardTest
         }
     }
 
+    @Test
+    void minorityQuorumIfNodesAreHardRemoved()
+    {
+        // the minority quorum without any node hard removed, with one, two, ...
+        assertMinorityQuorums(2, 1, 1);
+        assertMinorityQuorums(3, 2, 1, 1);
+        assertMinorityQuorums(4, 2, 2, 1, 1);
+        assertMinorityQuorums(5, 3, 2, 2, 1, 1);
+        assertMinorityQuorums(6, 3, 3, 2, 2, 1, 1);
+        assertMinorityQuorums(7, 4, 3, 3, 2, 2, 1, 1);
+    }
+
+    private static void assertMinorityQuorums(int rf, int... expected)
+    {
+        for (int removed = 0; removed < expected.length; ++removed)
+        {
+            for (int electorate = Shard.slowQuorumSize(rf); electorate <= rf; ++electorate)
+            {
+                Shard shard = shard(rf, electorate, removed);
+                String message = removed + " of " + rf + " removed, electorate " + electorate;
+                Assertions.assertEquals(expected[removed], shard.minorityQuorumSize(), message);
+                if (!shard.hasLostQuorum())
+                    Assertions.assertTrue(expected[removed] + shard.slowQuorumSize > rf - removed, message);
+            }
+        }
+    }
+
     // the nodes with the lowest ids are the electorate, those with the highest ones are removed
     private static Shard shard(int rf, int electorate, int removed)
     {
