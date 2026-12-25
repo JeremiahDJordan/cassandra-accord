@@ -140,9 +140,12 @@ public class Shard
         return new Shard(range, nodes, nodes.without(fastPathElectorate::contains), hardRemoved, flags);
     }
 
+    /**
+     * Enough replicas that are not hard removed to overlap with every later quorum
+     */
     public final int minorityQuorumSize()
     {
-        return (rf + 1) / 2;
+        return (rf - hardRemoved.size() + 1) / 2;
     }
 
     public boolean electorateIsSubset()
