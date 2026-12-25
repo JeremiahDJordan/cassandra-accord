@@ -91,6 +91,10 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
 
         public ShardOutcome<? super DurabilityTracker> onSuccess(Node.Id from)
         {
+            // the quorums are smaller without the hard removed nodes, so the answer of one can't count towards them
+            if (shard.hardRemoved.contains(from))
+                return onFailure(from);
+
             including.add(from);
             if (!ineligibleSet.contains(from.id))
                 --waitingOnSuccess;

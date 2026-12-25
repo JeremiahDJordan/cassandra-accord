@@ -18,6 +18,9 @@
 
 package accord.coordinate.tracking;
 
+import java.util.Arrays;
+import java.util.stream.IntStream;
+
 import accord.primitives.Range;
 import accord.topology.Topology;
 import org.junit.jupiter.api.Assertions;
@@ -50,5 +53,74 @@ public class DurabilityTrackerTest
         Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(3)));
         Assertions.assertTrue(responses.hasQuorumSuccess());
         Assertions.assertEquals(RequestStatus.Failed, responses.recordSuccess(id(1)));
+    }
+
+    @Test
+    void hardRemovedNodeAnswersFirst()
+    {
+        DurabilityTracker responses = hardRemoved(3, 1);
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(1)));
+        assertQuorums(false, false, responses);
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(2)));
+        assertQuorums(true, false, responses);
+        Assertions.assertEquals(RequestStatus.Success, responses.recordSuccess(id(3)));
+        assertQuorums(true, true, responses);
+
+        responses = hardRemoved(2, 1);
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(1)));
+        assertQuorums(false, false, responses);
+        Assertions.assertEquals(RequestStatus.Success, responses.recordSuccess(id(2)));
+        assertQuorums(true, true, responses);
+
+        responses = hardRemoved(5, 2);
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(1)));
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(2)));
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(3)));
+        assertQuorums(false, false, responses);
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(4)));
+        assertQuorums(true, false, responses);
+        Assertions.assertEquals(RequestStatus.Success, responses.recordSuccess(id(5)));
+    }
+
+    @Test
+    void hardRemovedNodeAnswersLast()
+    {
+        DurabilityTracker responses = hardRemoved(3, 1);
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(2)));
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(3)));
+        assertQuorums(true, true, responses);
+        Assertions.assertEquals(RequestStatus.Success, responses.recordSuccess(id(1)));
+        Assertions.assertFalse(responses.hasFailed());
+    }
+
+    @Test
+    void hardRemovedNodeFails()
+    {
+        DurabilityTracker responses = hardRemoved(3, 1);
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordFailure(id(1)));
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(2)));
+        assertQuorums(true, false, responses);
+        Assertions.assertEquals(RequestStatus.Success, responses.recordSuccess(id(3)));
+
+        // the answer doesn't make up for another failure
+        responses = hardRemoved(3, 1);
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordFailure(id(2)));
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(1)));
+        Assertions.assertEquals(RequestStatus.Failed, responses.recordSuccess(id(3)));
+        assertQuorums(true, false, responses);
+    }
+
+    private static void assertQuorums(boolean minority, boolean quorum, DurabilityTracker responses)
+    {
+        Assertions.assertEquals(minority, responses.hasMinorityQuorumSuccess());
+        Assertions.assertEquals(quorum, responses.hasQuorumSuccess());
+    }
+
+    // the nodes with the lowest ids are removed
+    private static DurabilityTracker hardRemoved(int rf, int removed)
+    {
+        int[] ids = IntStream.rangeClosed(1, rf).toArray();
+        Topology topology = topology(1, shard(range, idList(ids), idSet(ids)));
+        return new DurabilityTracker(topologies(topology.withHardRemoved(idList(Arrays.copyOf(ids, removed)))));
     }
 }
