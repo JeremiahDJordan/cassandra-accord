@@ -614,8 +614,8 @@ public abstract class ReadData extends AbstractRequest<Participants<?>, ReadData
                 if (unavailable == null) unavailable = discard = newUnavailable;
                 else
                 {
-                    unavailable = unavailable.with(newUnavailable);
                     discard = newUnavailable.without(unavailable);
+                    unavailable = unavailable.with(newUnavailable);
                 }
                 if (result != null)
                     result = result.without(discard);
