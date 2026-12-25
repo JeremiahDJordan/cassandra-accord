@@ -448,10 +448,7 @@ public class TopologyManager
                             ActiveEpoch e = next[i];
                             Topology newGlobal = next[i].all.withHardRemoved(topology.hardRemoved, cache);
                             if (newGlobal != e.all)
-                            {
-                                next[i] = new ActiveEpoch(node.id(), newGlobal, e.shardQuorumReady, e.receivedNodeReady, e.quorumReadyTracker,
-                                                          e.addedRanges, e.removedRanges, e.epochReady(), e.quorumReady(), e.closed(), e.retired());
-                            }
+                                next[i] = e.withHardRemoved(newGlobal, sorter.get(newGlobal));
                         }
                     }
 
