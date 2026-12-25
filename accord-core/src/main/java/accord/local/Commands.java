@@ -731,58 +731,6 @@ public class Commands
         @Override public ExecutionKind executionKind() { return ExecutionKind.APPLY; }
     }
 
-    private static class PostFastApply<V> extends AsyncChains.FlatMapLink<V, Void> implements Consumer<SafeCommandStore>, ExecutionContext
-    {
-        final CommandStore commandStore;
-        final TxnId txnId;
-        final Participants<?> participants;
-        final Timestamp applyAt;
-        final Writes writes;
-        final PersistableResult result;
-        final boolean force;
-
-        protected PostFastApply(Head<?> head, CommandStore commandStore, TxnId txnId, Participants<?> participants, Timestamp applyAt, Writes writes, PersistableResult result, boolean force)
-        {
-            super(head);
-            this.commandStore = commandStore;
-            this.txnId = txnId;
-            this.participants = participants;
-            this.applyAt = applyAt;
-            this.writes = writes;
-            this.result = result;
-            this.force = force;
-        }
-
-        @Override
-        public AsyncChain<Void> apply(V v)
-        {
-            return commandStore.continuationChain(this, this);
-        }
-
-        @Override
-        public void accept(SafeCommandStore safeStore)
-        {
-            SafeCommand safeCommand = safeStore.unsafeGetNoLogFault(txnId);
-            Command command = safeCommand.current();
-            logger.trace("{} applied, setting status to Applied and notifying listeners", command);
-            if (command.hasBeen(Applied) && !force)
-                return;
-
-            if (!command.hasBeen(PreApplied))
-                safeCommand.preapplied(safeStore, applyAt, writes, result);
-
-            Command applied = safeCommand.applied(safeStore, force);
-            safeStore.agent().replicaEvents().onApplied(safeStore, applied);
-            safeStore.notifyListeners(safeCommand, command);
-        }
-
-        @Override public TxnId primaryTxnId() { return txnId; }
-        @Override public Unseekables<?> keys() { return participants; }
-        @Override public LoadKeys loadKeys() { return ASYNC; }
-        @Override public String reason() { return "Post Apply"; }
-        @Override public ExecutionKind executionKind() { return ExecutionKind.APPLY; }
-    }
-
     public static AsyncChain<Void> applyChain(SafeCommandStore safeStore, Command.Executed command)
     {
         // TODO (required): make sure we are correctly handling (esp. C* side with validation logic) executing a transaction
@@ -953,14 +901,7 @@ public class Commands
                 }
                 else
                 {
-                    if (!fastWritesMayBypassSafeStore())
-                        replicaExecuteSlowApply(unsafeStore, ballot, txnId, route, txn, data, applyAt, stamp);
-                    else if (data != null && !data.validateReply(txnId, applyAt, applyAt.uniqueHlc()))
-                        notifyAfterFailedFastApply(unsafeStore, txnId);
-                    else if (stamp == unsafeStore.node.currentStamp() || unsafeStore.unsafeGetSafeToRead().lowerEntry(applyAt).getValue().containsAll(executes))
-                        replicaExecuteFastApply(unsafeStore, ballot, txnId, route, txn, data, applyAt, executes);
-                    else
-                        notifyAfterFailedFastApply(unsafeStore, txnId);
+                    replicaExecuteApply(unsafeStore, ballot, txnId, route, txn, data, applyAt, stamp);
                 }
             });
             return null;
@@ -974,25 +915,15 @@ public class Commands
         return command;
     }
 
-    private static void replicaExecuteFastApply(CommandStore unsafeStore, Ballot ballot, TxnId txnId, Route<?> route, PartialTxn txn, Data data, Timestamp applyAt, Participants<?> executes)
-    {
-        Writes writes = txn.execute(txnId, applyAt, data);
-        PersistableResult persistResult;
-        {
-            Result result = txn.result(txnId, applyAt, data);
-            unsafeStore.node.reportLocalExecution(txnId, route, ballot, applyAt, writes, result);
-            persistResult = result.toPersistable();
-        }
-        writes.applyDirect(unsafeStore, executes, txn)
-              .then(head -> new PostFastApply<>(head, unsafeStore, txnId, executes, applyAt, writes, persistResult, false))
-              .begin(unsafeStore.agent);
-    }
-
-    private static void replicaExecuteSlowApply(CommandStore unsafeStore, Ballot ballot, TxnId txnId, Route<?> route, PartialTxn txn, Data data, Timestamp applyAt, long stamp)
+    private static void replicaExecuteApply(CommandStore unsafeStore, Ballot ballot, TxnId txnId, Route<?> route, PartialTxn txn, Data data, Timestamp applyAt, long stamp)
     {
         unsafeStore.execute(ExecutionContext.unsequenced(txnId, "Replica Apply"), safeStore -> {
             SafeCommand safeCommand = safeStore.unsafeGetNoLogFault(txnId);
             Command command = safeCommand.current();
+            // otherwise this transaction or a later one can have written something that we have read
+            if (command.saveStatus.compareTo(SaveStatus.NotDefined) <= 0 || command.saveStatus.compareTo(SaveStatus.PreApplied) >= 0)
+                return;
+
             if (stamp != unsafeStore.node.currentStamp() && !safeStore.safeToReadAt(applyAt).containsAll(command.route()))
             {
                 notifyAfterFailedFastApply(safeStore, txnId);
@@ -1000,16 +931,11 @@ public class Commands
             else
             {
                 Writes writes = txn.execute(txnId, applyAt, data);
-                PersistableResult persistResult;
-                {
-                    Result result = txn.result(txnId, applyAt, data);
-                    unsafeStore.node.reportLocalExecution(txnId, route, ballot, applyAt, writes, result);
-                    persistResult = result.toPersistable();
-                }
-                if (command.saveStatus.compareTo(SaveStatus.PreApplied) <= 0)
-                    apply(Applying, safeStore, safeCommand, command.participants, command.acceptedOrCommitted(), txnId, command.route(), applyAt, command.partialDeps(), command.partialTxn(), writes, persistResult);
+                Result result = txn.result(txnId, applyAt, data);
+                unsafeStore.node.reportLocalExecution(txnId, route, ballot, applyAt, writes, result);
+                apply(Applying, safeStore, safeCommand, command.participants, command.acceptedOrCommitted(), txnId, command.route(), applyAt, command.partialDeps(), command.partialTxn(), writes, result.toPersistable());
             }
-        });
+        }, unsafeStore.agent());
     }
 
     private static void notifyAfterFailedFastApply(CommandStore unsafeStore, TxnId txnId)

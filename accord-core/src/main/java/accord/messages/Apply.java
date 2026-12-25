@@ -131,7 +131,8 @@ public class Apply extends RouteRequest<ApplyReply>
     @Override
     public Cancellable submit()
     {
-        if (flags.contains(READY_TO_EXECUTE) && fastWritesMayBypassSafeStore() && kind == Kind.Maximal && !txnId.isSyncPoint())
+        // a transaction that reads must record that it is applying before it writes, so that nobody can read its own writes for it
+        if (flags.contains(READY_TO_EXECUTE) && fastWritesMayBypassSafeStore() && kind == Kind.Maximal && !txnId.isSyncPoint() && txn.read().keys().isEmpty())
             return node.commandStores().mapReduceConsume(minEpoch, maxEpoch, this.overrideWithSynchronousApply(this::applyDirect));
 
         return node.commandStores().mapReduceConsume(minEpoch, maxEpoch, this);

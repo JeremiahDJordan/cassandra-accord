@@ -34,6 +34,7 @@ import accord.local.Command;
 import accord.local.Command.Committed;
 import accord.local.CommandStore;
 import accord.local.CommandStores;
+import accord.local.ExecutionContext;
 import accord.local.Node;
 import accord.local.SafeCommand;
 import accord.local.SafeCommandStore;
@@ -59,7 +60,6 @@ import static accord.api.ProgressLog.BlockedUntil.CanApply;
 import static accord.api.ProgressLog.BlockedUntil.HasStableDeps;
 import static accord.api.ProtocolModifiers.dataStoreDetectsFutureReads;
 import static accord.api.ProtocolModifiers.fastReadsMayBypassSafeStore;
-import static accord.api.ProtocolModifiers.fastWritesMayBypassSafeStore;
 import static accord.coordinate.ExecuteFlag.HAS_UNIQUE_HLC;
 import static accord.coordinate.ExecuteFlag.NO_WAIT;
 import static accord.coordinate.ExecuteFlag.READY_TO_EXECUTE;
@@ -622,6 +622,45 @@ public abstract class ReadData extends AbstractRequest<Participants<?>, ReadData
             }
         }
 
+        if (mayIncludeLaterWrites(result)) completeUnlessApplied(commandStore, result, unavailable);
+        else readCompleteInternal(commandStore, result, unavailable);
+    }
+
+    /**
+     * Without a listener we don't notice if the transaction or a later one is applied while we read. Any data with a later
+     * timestamp could come from them, but clients may also choose timestamps in the future.
+     */
+    private boolean mayIncludeLaterWrites(@Nullable Data data)
+    {
+        if (data == null || requiresListenersDuringExecution || txnId.awaitsOnlyDeps())
+            return false;
+
+        long safeToReadHlc;
+        synchronized (this)
+        {
+            safeToReadHlc = uniqueHlc == 0 ? executeAt.hlc() : uniqueHlc;
+        }
+        return !data.validateReply(txnId, executeAt, safeToReadHlc);
+    }
+
+    /**
+     * Neither the transaction nor a later one can have written anything before the transaction was PreApplied
+     */
+    private void completeUnlessApplied(CommandStore commandStore, Data result, @Nullable Ranges unavailable)
+    {
+        commandStore.submit(ExecutionContext.unsequenced(txnId, "Validate Read"), safeStore -> {
+            StoreParticipants participants = StoreParticipants.execute(safeStore, scope, txnId, minEpoch(), executeAtEpoch);
+            SaveStatus saveStatus = safeStore.get(txnId, participants).current().saveStatus();
+            return saveStatus.compareTo(SaveStatus.NotDefined) > 0 && saveStatus.compareTo(SaveStatus.PreApplied) < 0;
+        }).invoke((valid, fail) -> {
+            if (fail != null) onFailure(null, fail);
+            else if (!valid) onFailure(CommitOrReadNack.Redundant, null);
+            else readCompleteInternal(commandStore, result, unavailable);
+        });
+    }
+
+    private void readCompleteInternal(CommandStore commandStore, @Nullable Data result, @Nullable Ranges unavailable)
+    {
         Registered cancelSelf;
         Cancellable clear;
         synchronized(this)
@@ -772,17 +811,9 @@ public abstract class ReadData extends AbstractRequest<Participants<?>, ReadData
 
     protected void reply(Ranges unavailable, Data data, long uniqueHlc)
     {
-        if (data != null && !txnId.awaitsOnlyDeps() && !data.validateReply(txnId, executeAt, validateHlc()))
-            reply(CommitOrReadNack.Redundant, null);
-        else
-            reply(new ReadOk(unavailable, data, uniqueHlc), null);
-    }
-
-    private long validateHlc()
-    {
-        if (!requiresListenersDuringExecution || (fastWritesMayBypassSafeStore() && txnId.isWrite()))
-            return uniqueHlc == 0 ? executeAt.hlc() : uniqueHlc;
-        return 0;
+        if (data != null && requiresListenersDuringExecution && !txnId.awaitsOnlyDeps())
+            Invariants.require(data.validateReply(txnId, executeAt, 0));
+        reply(new ReadOk(unavailable, data, uniqueHlc), null);
     }
 
     protected void reply(ReadReply reply, Throwable fail)
