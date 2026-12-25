@@ -69,6 +69,7 @@ import accord.topology.Topology;
 import accord.utils.async.AsyncChain;
 import accord.utils.async.AsyncResults;
 import org.assertj.core.api.Assertions;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
@@ -216,6 +217,33 @@ class ReadDataTest
             ReplyContext replyContext = state.process();
 
             Mockito.verify(replyContext).reply(Mockito.eq(state.node.id()), Mockito.eq(state.sink), Mockito.eq(ReadData.CommitOrReadNack.Redundant), Mockito.isNull());
+        });
+    }
+
+    /**
+     * The ranges become unavailable while they are read, so their data must not be in the reply
+     */
+    @Test
+    public void rangesBecomeUnavailableDuringRead()
+    {
+        test(state -> {
+            state.readyToExecute();
+            ReplyContext replyContext = state.process();
+            state.forEach(store -> check(store.chain(ExecutionContext.unsequenced(state.txnId, "Test"), safeStore -> {
+                safeStore.markUnsafeToRead(RANGES);
+            })));
+
+            Data data = Mockito.mock(Data.class);
+            Mockito.when(data.merge(any())).thenReturn(data);
+            Mockito.when(data.without(any())).thenAnswer(i -> ((Ranges) i.getArgument(0)).isEmpty() ? data : null);
+            Mockito.when(data.validateReply(any(), any(), Mockito.anyLong())).thenReturn(true);
+            state.readResult.setSuccess(data);
+
+            ArgumentCaptor<Reply> reply = ArgumentCaptor.forClass(Reply.class);
+            Mockito.verify(replyContext).reply(Mockito.eq(state.node.id()), Mockito.eq(state.sink), reply.capture(), Mockito.isNull());
+            ReadData.ReadOk ok = (ReadData.ReadOk) reply.getValue();
+            Assertions.assertThat(ok.unavailable.containsAll(state.keys.toParticipants())).isTrue();
+            Assertions.assertThat(ok.data).isNull();
         });
     }
 
