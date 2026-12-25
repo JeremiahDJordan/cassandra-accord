@@ -54,6 +54,7 @@ import accord.utils.async.Cancellable;
 import static accord.api.ProtocolModifiers.permitLocalDelivery;
 import static accord.api.TopologySorter.NodeStatus.DEGRADED;
 import static accord.api.TopologySorter.NodeStatus.HEALTHY;
+import static accord.api.TopologySorter.NodeStatus.UNAVAILABLE;
 import static accord.coordinate.AbstractCoordination.LocalExecuteState.PENDING;
 import static accord.coordinate.AbstractCoordination.LocalExecuteState.SUCCESS;
 import static accord.coordinate.AbstractCoordination.LocalExecuteState.TIMEOUT;
@@ -218,7 +219,12 @@ public abstract class AbstractCoordination<P extends Participants<?>, Result, Re
                         Invariants.require(replyState[i] == null);
 
                         NodeStatus nodeStatus = topologies.status(to);
-                        if (nodeStatus.isFaulty() && to.equals(node.id()))
+                        if (to.equals(node.id()) && topologies.current().hardRemovedIds().contains(to))
+                        {
+                            // the quorum has been reduced on the promise that we don't vote
+                            nodeStatus = UNAVAILABLE;
+                        }
+                        else if (nodeStatus.isFaulty() && to.equals(node.id()))
                         {
                             // don't drop self-addressed messages; this is generally sensible, but in particular
                             // helps us achieve KnownToSelf statuses promptly on startup/rebootstrap that are necessary for progress
