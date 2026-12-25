@@ -18,8 +18,16 @@
 
 package accord.topology;
 
+import java.util.HashSet;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+
+import accord.impl.IntKey;
+import accord.local.Node;
+import accord.utils.SortedArrays.SortedArrayList;
+
+import static accord.Utils.id;
 
 public class ShardTest
 {
@@ -131,5 +139,56 @@ public class ShardTest
         assertSimpleFastQuorumSize(6, 9, 6);
         assertSimpleFastQuorumSize(5, 9, 5);
         assertInvalidFastPathElectorateSize(9, 4);
+    }
+
+    private static final int LOST = 0;
+
+    @Test
+    void recoveryQuorumIfNodesAreHardRemoved()
+    {
+        // the recovery quorum without any node hard removed, with one, two, ...
+        assertRecoveryQuorums(1, 1, 1, LOST);
+        assertRecoveryQuorums(2, 2, 2, 1, LOST);
+        assertRecoveryQuorums(3, 2, 2, 2, LOST, LOST);
+        assertRecoveryQuorums(3, 3, 2, 2, LOST, LOST);
+        assertRecoveryQuorums(4, 3, 3, 2, 2, LOST, LOST);
+        assertRecoveryQuorums(4, 4, 3, 3, LOST, LOST, LOST);
+        assertRecoveryQuorums(5, 3, 3, 3, 3, LOST, LOST, LOST);
+        assertRecoveryQuorums(5, 5, 3, 3, 3, LOST, LOST, LOST);
+        assertRecoveryQuorums(6, 4, 4, 4, 3, 3, LOST, LOST, LOST);
+        assertRecoveryQuorums(6, 5, 4, 4, 4, LOST, LOST, LOST, LOST);
+        assertRecoveryQuorums(6, 6, 4, 4, 4, LOST, LOST, LOST, LOST);
+        assertRecoveryQuorums(7, 7, 4, 4, 4, 4, LOST, LOST, LOST, LOST);
+        assertRecoveryQuorums(8, 5, 5, 5, 5, 4, 4, LOST, LOST, LOST, LOST);
+        assertRecoveryQuorums(8, 6, 5, 5, 5, 5, LOST, LOST, LOST, LOST, LOST);
+        assertRecoveryQuorums(8, 7, 5, 5, 5, 5, LOST, LOST, LOST, LOST, LOST);
+        assertRecoveryQuorums(8, 8, 5, 5, 5, 5, LOST, LOST, LOST, LOST, LOST);
+        assertRecoveryQuorums(9, 9, 5, 5, 5, 5, 5, LOST, LOST, LOST, LOST, LOST);
+    }
+
+    private static void assertRecoveryQuorums(int rf, int electorate, int... expected)
+    {
+        Assertions.assertEquals(rf + 1, expected.length);
+        for (int removed = 0; removed <= rf; ++removed)
+        {
+            Shard shard = shard(rf, electorate, removed);
+            String message = removed + " of " + rf + " removed, electorate " + electorate;
+            Assertions.assertEquals(expected[removed] == LOST, shard.hasLostQuorum(), message);
+            if (expected[removed] != LOST)
+            {
+                Assertions.assertEquals(expected[removed], shard.recoveryQuorumSize, message);
+                Assertions.assertEquals(expected[removed], shard.slowQuorumSize, message);
+            }
+        }
+    }
+
+    // the nodes with the lowest ids are the electorate, those with the highest ones are removed
+    private static Shard shard(int rf, int electorate, int removed)
+    {
+        Node.Id[] nodes = new Node.Id[rf];
+        for (int i = 0; i < rf; ++i)
+            nodes[i] = id(i + 1);
+        SortedArrayList<Node.Id> ids = SortedArrayList.ofSorted(nodes);
+        return Shard.create(IntKey.range(0, 100), ids, new HashSet<>(ids.subList(0, electorate)), SortedArrayList.ofSorted(ids.subList(rf - removed, rf).toArray(new Node.Id[0])), Shard.NO_FLAGS);
     }
 }
