@@ -18,6 +18,7 @@
 
 package accord.messages;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -33,12 +34,14 @@ import org.junit.jupiter.api.Test;
 import accord.Utils;
 import accord.api.Data;
 import accord.api.MessageSink.ReplySink;
+import accord.api.ProtocolModifiers;
 import accord.api.Query;
 import accord.api.Read;
 import accord.api.Result.PersistableResult;
 import accord.api.RoutingKey;
 import accord.api.Update;
 import accord.api.Write;
+import accord.coordinate.ExecuteFlag.ExecuteFlags;
 import accord.impl.IntKey;
 import accord.impl.TopologyFactory;
 import accord.impl.mock.MockCluster;
@@ -76,6 +79,7 @@ import org.mockito.stubbing.Answer;
 
 import static accord.Utils.createNode;
 import static accord.Utils.id;
+import static accord.coordinate.ExecuteFlag.HAS_UNIQUE_HLC;
 import static accord.primitives.Routable.Domain.Key;
 import static accord.utils.Invariants.illegalState;
 import static accord.utils.async.AsyncChainUtils.getUninterruptibly;
@@ -247,6 +251,59 @@ class ReadDataTest
         });
     }
 
+    /**
+     * The read has no listener, and its data has a later timestamp than the transaction. This is fine unless the
+     * transaction, or one after it, may have been applied.
+     */
+    @Test
+    public void laterTimestampWithoutListener()
+    {
+        testLaterTimestamp(state -> {}, true);
+        testLaterTimestamp(State::apply, false);
+    }
+
+    private void testLaterTimestamp(Consumer<State> duringRead, boolean expectOk)
+    {
+        boolean detectsFutureReads = ProtocolModifiers.dataStoreDetectsFutureReads();
+        setDataStoreDetectsFutureReads(true);
+        try
+        {
+            test(state -> {
+                state.readyToExecute();
+                ReplyContext replyContext = state.process(ExecuteFlags.get(HAS_UNIQUE_HLC));
+                duringRead.accept(state);
+
+                Data data = Mockito.mock(Data.class);
+                Mockito.when(data.merge(any())).thenReturn(data);
+                Mockito.when(data.validateReply(any(), any(), Mockito.anyLong())).thenReturn(false);
+                state.readResult.setSuccess(data);
+
+                ArgumentCaptor<Reply> reply = ArgumentCaptor.forClass(Reply.class);
+                Mockito.verify(replyContext).reply(Mockito.eq(state.node.id()), Mockito.eq(state.sink), reply.capture(), Mockito.isNull());
+                if (expectOk) Assertions.assertThat(((ReadData.ReadOk) reply.getValue()).data).isSameAs(data);
+                else Assertions.assertThat(reply.getValue()).isEqualTo(ReadData.CommitOrReadNack.Redundant);
+            });
+        }
+        finally
+        {
+            setDataStoreDetectsFutureReads(detectsFutureReads);
+        }
+    }
+
+    private static void setDataStoreDetectsFutureReads(boolean value)
+    {
+        try
+        {
+            Field field = ProtocolModifiers.class.getDeclaredField("dataStoreDetectsFutureReads");
+            field.setAccessible(true);
+            field.set(null, value);
+        }
+        catch (ReflectiveOperationException e)
+        {
+            throw new AssertionError(e);
+        }
+    }
+
     private static List<CommandStore> stores(State state)
     {
         List<CommandStore> stores = new ArrayList<>(2);
@@ -337,8 +394,13 @@ class ReadDataTest
 
         ReplyContext process()
         {
+            return process(ExecuteFlags.none());
+        }
+
+        ReplyContext process(ExecuteFlags flags)
+        {
             ReplyContext replyContext = Mockito.mock(ReplyContext.class);
-            ReadData readData = new ReadTxnData(node.id(), TOPOLOGIES, txnId, keys.toParticipants(), null, null, txnId.epoch());
+            ReadData readData = new ReadTxnData(node.id(), TOPOLOGIES, txnId, keys.toParticipants(), null, null, txnId.epoch(), flags);
             readData.process(node, node.id(), replyContext);
             return replyContext;
         }
