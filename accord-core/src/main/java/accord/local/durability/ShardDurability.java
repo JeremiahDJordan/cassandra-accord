@@ -35,6 +35,8 @@ import org.slf4j.LoggerFactory;
 import accord.api.Scheduler.Scheduled;
 import accord.coordinate.CoordinateSyncPoint;
 import accord.coordinate.CoordinationFailed;
+import accord.coordinate.Invalidated;
+import accord.coordinate.Preempted;
 import accord.local.DurableBefore;
 import accord.local.Node;
 import accord.local.ShardDistributor;
@@ -119,7 +121,7 @@ public class ShardDurability
         long lastStartedAtMicros;
         long cycleStartedAtMicros;
         DurableBefore.Entry cycleMin = DurableBefore.Entry.NONE;
-        int retries;
+        int retries, successesSinceTimeout;
 
         Cancellable scheduled;
 
@@ -326,17 +328,26 @@ public class ShardDurability
         {
             if (retries > 0)
                 --retries;
-            else if (currentSplits > maxSplits)
-                currentSplits = Math.max(maxSplits, (int)(currentSplits * 0.9));
+
+            // try larger ranges only once a whole shard's worth has succeeded, as each attempt that is too large has to time out
+            if (++successesSinceTimeout >= currentSplits && currentSplits > cycleLength)
+            {
+                currentSplits = Math.max(cycleLength, (currentSplits + 1) / 2);
+                successesSinceTimeout = 0;
+            }
         }
 
-        synchronized void retry(Ranges ranges)
+        synchronized void retry(Ranges ranges, Throwable failure)
         {
             if (stopped)
                 return;
 
             ++retries;
-            if (currentSplits < maxSplits)
+            // smaller ranges can help after a timeout, but not if we were preempted by another coordinator or our id was rejected
+            boolean collision = failure instanceof Preempted || failure instanceof Invalidated;
+            if (!collision)
+                successesSinceTimeout = 0;
+            if (!collision && currentSplits < maxSplits)
             {
                 currentSplits = Math.min(currentSplits * 2, maxSplits);
                 logger.info("Increased numberOfSplits to {} for shard {}", currentSplits, shard.range);
@@ -393,7 +404,7 @@ public class ShardDurability
                             )))
                             .begin((success, fail) -> {
                                 scheduled = null;
-                                if (fail != null) retry(ranges);
+                                if (fail != null) retry(ranges, fail);
                                 else success(success, ranges);
                             });
         }
