@@ -20,6 +20,7 @@ package accord.coordinate;
 
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 
 import org.junit.jupiter.api.Test;
@@ -41,21 +42,28 @@ import accord.primitives.Keys;
 import accord.primitives.Ranges;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
+import accord.topology.Topology;
+import accord.utils.async.AsyncChain;
 import accord.utils.async.Cancellable;
 
 import static accord.Utils.id;
+import static accord.Utils.idList;
 import static accord.Utils.ids;
 import static accord.Utils.ranges;
+import static accord.Utils.shard;
+import static accord.Utils.topology;
 import static accord.Utils.writeTxn;
 import static accord.impl.IntKey.keys;
 import static accord.impl.IntKey.range;
 import static accord.primitives.Routable.Domain.Key;
 import static accord.primitives.Routable.Domain.Range;
+import static accord.primitives.Txn.Kind.EphemeralRead;
 import static accord.primitives.Txn.Kind.Read;
 import static accord.primitives.Txn.Kind.Write;
 import static accord.utils.async.AsyncChainUtils.getUninterruptibly;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -259,5 +267,43 @@ public class CoordinateTransactionTest
             listener.accept(safeStore, command);
             return true;
         };
+    }
+
+    @Test
+    void hardRemovedNodeCannotDecideAlone() throws Throwable
+    {
+        for (int hardRemoved : new int[]{ 1, 2 })
+        {
+            // the quorum of two replicas is one if either of them is hard removed
+            Topology topology = topology(1, shard(range(0, 100), idList(1, 2))).withHardRemoved(idList(hardRemoved));
+            try (MockCluster cluster = MockCluster.builder().nodes(2).topology(topology).build())
+            {
+                cluster.networkFilter.isolate(id(2));
+                Node node = cluster.get(1);
+                Keys keys = keys(10);
+                AsyncChain<Result> chain = CoordinateTransaction.coordinate(node, node.nextTxnIdWithDefaultFlags(keys, Write, Key), writeTxn(keys));
+                if (hardRemoved == 1) assertThrows(ExecutionException.class, () -> getUninterruptibly(chain, 10, TimeUnit.SECONDS));
+                else assertEquals(MockStore.RESULT, getUninterruptibly(chain, 10, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    @Test
+    void hardRemovedNodeDoesNotCoordinate()
+    {
+        for (Txn.Kind kind : new Txn.Kind[]{ Write, EphemeralRead })
+        {
+            AtomicInteger sent = new AtomicInteger();
+            Topology topology = topology(1, shard(range(0, 100), idList(1, 2, 3, 4))).withHardRemoved(idList(1));
+            try (MockCluster cluster = MockCluster.builder().nodes(4).topology(topology).build())
+            {
+                cluster.networkFilter.addFilter(from -> from.equals(id(1)), to -> !to.equals(id(1)), message -> { sent.incrementAndGet(); return false; });
+                Node node = cluster.get(1);
+                Keys keys = keys(10);
+                AsyncChain<Result> chain = node.coordinate(node.nextTxnIdWithDefaultFlags(keys, kind, Key), writeTxn(keys));
+                assertThrows(ExecutionException.class, () -> getUninterruptibly(chain, 10, TimeUnit.SECONDS));
+                assertEquals(0, sent.get());
+            }
+        }
     }
 }

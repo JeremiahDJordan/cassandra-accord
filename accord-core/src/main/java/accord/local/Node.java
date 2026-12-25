@@ -18,6 +18,7 @@
 
 package accord.local;
 
+import java.util.Collections;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -66,6 +67,7 @@ import accord.api.Timeouts;
 import accord.api.TopologySorter;
 import accord.coordinate.CoordinateEphemeralRead;
 import accord.coordinate.CoordinateTransaction;
+import accord.coordinate.Exhausted;
 import accord.coordinate.Coordination;
 import accord.coordinate.CoordinationAdapter;
 import accord.coordinate.CoordinationAdapter.Factory.Kind;
@@ -779,6 +781,10 @@ public class Node implements NodeCommandStoreService, UncaughtExceptionListener.
 
     private AsyncChain<Result> initiateCoordination(TxnId txnId, Txn txn)
     {
+        // the other replicas decide without us
+        if (topology.current().hardRemovedIds().contains(id))
+            return AsyncChains.failure(Exhausted.exhausted(agent, txnId, null, null, Collections.singletonList(id)));
+
         if (txnId.kind() == Txn.Kind.EphemeralRead)
             return CoordinateEphemeralRead.coordinate(this, txnId, txn);
         else
