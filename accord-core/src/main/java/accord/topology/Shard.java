@@ -91,7 +91,7 @@ public class Shard
         if (hardRemoved.size() >= maxFailures)
         {
             int healthy = rf - hardRemoved.size();
-            int absoluteMaxFailures = rf - (slowQuorumSize - 1); // cannot have more failures than this without breaking original quorum
+            int absoluteMaxFailures = rf - minRecoveryQuorumSize(); // cannot have more failures than this without missing decisions made by an original quorum
             int newMaxFailures = maxToleratedFailures(healthy) + hardRemoved.size(); // new 'healthy' quorum can support this many max failures
             // update maxFailures:
             //  - if we have hard removed more nodes than absoluteMaxFailures then we have broken our guarantees and want to make some progress with remaining nodes
@@ -109,7 +109,19 @@ public class Shard
 
     public boolean hasLostQuorum()
     {
-        return recoveryQuorumSize + slowQuorumSize(rf) <= rf;
+        return recoveryQuorumSize < minRecoveryQuorumSize();
+    }
+
+    /**
+     * The fewest replicas that overlap with every original slow quorum, and can rule out that an original fast quorum
+     * has decided another transaction (see {@link #fastQuorumSize(int, int, int, int)})
+     */
+    private int minRecoveryQuorumSize()
+    {
+        int min = rf - slowQuorumSize(rf) + 1;
+        min = Math.max(min, rf + fastPathElectorateSize - 2 * simpleFastQuorumSize + 1);
+        min = Math.max(min, rf + fastPathElectorateSize - 2 * privilegedWithoutDepsFastQuorumSize);
+        return Math.max(min, rf + fastPathElectorateSize - 2 * privilegedWithDepsFastQuorumSize - 1);
     }
 
     public static Shard create(Range range, SortedArrayList<Id> nodes, Set<Id> fastPathElectorate)

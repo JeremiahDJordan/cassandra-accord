@@ -253,6 +253,29 @@ public class TopologyManagerTest
     }
 
     @Test
+    void quorumReadyIfNodeIsHardRemoved()
+    {
+        Shard shard = shard(range(100, 200), idList(2, 3), idSet(2, 3));
+        for (int ready : new int[]{ 2, 3 })
+        {
+            TopologyManager service = createTopologyManager();
+            service.reportTopology(topology(1, shard));
+            service.reportTopology(topology(2, shard));
+            service.onReadyToCoordinate(id(ready), 2);
+            Assertions.assertFalse(service.unsafeGetActiveEpoch(2).isQuorumReady());
+
+            // the quorum is one from here on, and only the report of the node that is left counts
+            service.reportTopology(topology(3, shard).withHardRemoved(idList(3)));
+            Assertions.assertEquals(ready == 2, service.unsafeGetActiveEpoch(2).isQuorumReady());
+            service.onReadyToCoordinate(id(3), 3);
+            Assertions.assertFalse(service.unsafeGetActiveEpoch(3).isQuorumReady());
+            service.onReadyToCoordinate(id(2), 3);
+            Assertions.assertTrue(service.unsafeGetActiveEpoch(2).isQuorumReady());
+            Assertions.assertTrue(service.unsafeGetActiveEpoch(3).isQuorumReady());
+        }
+    }
+
+    @Test
     void quorumReadyPastEpochs()
     {
         TopologyManager service = createTopologyManager();

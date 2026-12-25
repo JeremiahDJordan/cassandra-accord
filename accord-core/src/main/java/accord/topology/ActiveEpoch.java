@@ -96,6 +96,19 @@ public final class ActiveEpoch
         this.retired = retired;
     }
 
+    /**
+     * @param all our topology with some nodes marked as hard removed, which changes the quorums
+     */
+    ActiveEpoch withHardRemoved(Topology all, TopologySorter sorter)
+    {
+        QuorumTracker tracker = quorumReadyTracker == null ? null : new QuorumTracker(new Topologies.Single(sorter, all));
+        ActiveEpoch result = new ActiveEpoch(self, all, SimpleBitSet.allocate(all.shards.length), SimpleBitSet.allocate(all.nodes.size()), tracker,
+                                             addedRanges, removedRanges, epochReady, quorumReady, closed, retired);
+        for (int i = receivedNodeReady.nextSetBit(0) ; i >= 0 ; i = receivedNodeReady.nextSetBit(i + 1))
+            result.onReadyToCoordinate(all.nodes.get(i));
+        return result;
+    }
+
     boolean isQuorumReady()
     {
         return quorumReadyTracker == null
@@ -135,6 +148,10 @@ public final class ActiveEpoch
     {
         if (quorumReadyTracker == null)
             return true;
+
+        // the others have to be ready without it
+        if (all.hardRemovedIds().contains(node))
+            return false;
 
         int index = all.nodes.indexOf(node);
         if (index < 0)
