@@ -197,6 +197,15 @@ public abstract class AbstractTracker<ST extends ShardTracker>
         return topologies.nodes();
     }
 
+    /**
+     * Whether to ask a replica that is {@link NodeStatus#UNREADABLE}, because we don't need data from it. A replica that has
+     * lost some of its log must fail a request that it can't answer because of that.
+     */
+    protected boolean permitUnreadable(Id replica)
+    {
+        return false;
+    }
+
     public SortedArrayList<Id> filterAndRecordUnreadable(@Nullable Tracing tracing)
     {
         return filterAndRecordUnreadable(topologies.nodes(), tracing);
@@ -235,7 +244,7 @@ public abstract class AbstractTracker<ST extends ShardTracker>
         {
             Id node = nodes.get(i);
             NodeStatus status = sorter.status(node);
-            if (status.isUnreadable())
+            if (status.isUnreadable() && !(status == NodeStatus.UNREADABLE && reportTo.permitUnreadable(node)))
             {
                 if (tracing != null)
                     tracing.trace(null, "%s considered %s; recording failure", node, status);
