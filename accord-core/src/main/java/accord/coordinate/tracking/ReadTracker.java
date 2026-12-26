@@ -243,6 +243,8 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
     protected final IntHashSet inflight; // TODO (expected): SortedArraySet (or create an equivalent hash variant)
     protected final List<Id> candidates; // TODO (easy, efficiency): use Agrona's IntArrayList
     private IntHashSet slow;
+    private IntHashSet unreadable; // candidates that we only ask once no other replica can answer
+    private boolean canAskUnreadable = true;
     protected int waitingOnData;
     protected boolean waitingOnSelf;
 
@@ -268,14 +270,39 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
 
     public boolean initialise(@Nullable Tracing tracing)
     {
-        SortedArrayList<Id> candidates = filterAndRecordUnreadable(tracing);
+        SortedArrayList<Id> candidates = filterAndRecordUnreadable(permitUnreadable(), tracing);
         if (candidates == null)
             return false;
 
         if (tracing != null)
             tracing.trace(null, "candidates %s", candidates);
         this.candidates.addAll(candidates);
+        if (permitUnreadable())
+        {
+            for (Id id : candidates)
+            {
+                if (!topologies.status(id).isUnreadable())
+                    continue;
+                if (unreadable == null)
+                    unreadable = new IntHashSet(candidates.size());
+                unreadable.add(id.id);
+            }
+        }
         return true;
+    }
+
+    /**
+     * Whether an unreadable replica may be asked, as we don't read data from it. A replica that has lost some of its log
+     * must fail a request that it can't answer because of that.
+     */
+    protected boolean permitUnreadable()
+    {
+        return false;
+    }
+
+    private boolean isUnreadable(Id id)
+    {
+        return unreadable != null && unreadable.contains(id.id);
     }
 
     @VisibleForTesting
@@ -308,7 +335,10 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
         if (!slow.add(from.id)) // we can mark slow responses due to ReadCoordinator.TryAlternative OR onSlowResponse
             return RequestStatus.NoChange;
 
-        return recordResponse(this, from, ReadShardTracker::recordSlowResponse, true);
+        // the slow replica can still answer, or fail
+        canAskUnreadable = false;
+        try { return recordResponse(this, from, ReadShardTracker::recordSlowResponse, true); }
+        finally { canAskUnreadable = true; }
     }
 
     /**
@@ -424,11 +454,14 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
         // TODO (desired, consider): maybe for each additional candidate do one linear compare run to find better secondary match
         //       OR at least discount candidates that do not contribute additional knowledge beyond those additional
         //       candidates already contacted, since implementations are likely to sort primarily by health
-        candidates.sort((a, b) -> topologies().compare(a, b, toRead));
+        candidates.sort((a, b) -> isUnreadable(a) == isUnreadable(b) ? topologies().compare(a, b, toRead) : isUnreadable(a) ? -1 : 1);
         int i = candidates.size() - 1;
         while (i >= 0)
         {
             Id candidate = candidates.get(i);
+            if (!canAskUnreadable && isUnreadable(candidate))
+                break;
+
             topologies().forEach((topology, ti) -> {
                 int offset = topologyOffset(ti);
                 topology.forEachOn(candidate, (s, si) -> toRead.clear(offset + si));

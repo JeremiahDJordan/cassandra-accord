@@ -199,7 +199,15 @@ public abstract class AbstractTracker<ST extends ShardTracker>
 
     public SortedArrayList<Id> filterAndRecordUnreadable(@Nullable Tracing tracing)
     {
-        return filterAndRecordUnreadable(topologies.nodes(), tracing);
+        return filterAndRecordUnreadable(false, tracing);
+    }
+
+    /**
+     * @param permitUnreadable whether to keep replicas that are {@link NodeStatus#UNREADABLE}, but not those of a lower status
+     */
+    protected SortedArrayList<Id> filterAndRecordUnreadable(boolean permitUnreadable, @Nullable Tracing tracing)
+    {
+        return filterAndRecordUnreadable(topologies.nodes(), topologies, this, permitUnreadable, tracing);
     }
 
     public SortedArrayList<Id> filterAndRecordUnreadable(SortedArrayList<Id> ids, @Nullable Tracing tracing)
@@ -228,6 +236,11 @@ public abstract class AbstractTracker<ST extends ShardTracker>
 
     public static SortedArrayList<Id> filterAndRecordUnreadable(SortedArrayList<Id> nodes, TopologySorter sorter, AbstractTracker<?> reportTo, @Nullable Tracing tracing)
     {
+        return filterAndRecordUnreadable(nodes, sorter, reportTo, false, tracing);
+    }
+
+    private static SortedArrayList<Id> filterAndRecordUnreadable(SortedArrayList<Id> nodes, TopologySorter sorter, AbstractTracker<?> reportTo, boolean permitUnreadable, @Nullable Tracing tracing)
+    {
         Object[] buffer = null;
         int bufferCount = 0;
         int previ = 0;
@@ -235,7 +248,7 @@ public abstract class AbstractTracker<ST extends ShardTracker>
         {
             Id node = nodes.get(i);
             NodeStatus status = sorter.status(node);
-            if (status.isUnreadable())
+            if (status.isUnreadable() && !(permitUnreadable && status == NodeStatus.UNREADABLE))
             {
                 if (tracing != null)
                     tracing.trace(null, "%s considered %s; recording failure", node, status);
