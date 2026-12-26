@@ -79,6 +79,11 @@ public class CoordinateMaxConflict extends AbstractCoordinatePreAccept<Timestamp
 
     public static void maxConflict(Node node, Routables<?> keysOrRanges, BiConsumer<? super Timestamp, Throwable> callback)
     {
+        maxConflict(node, keysOrRanges, Timestamp.NONE, callback);
+    }
+
+    private static void maxConflict(Node node, Routables<?> keysOrRanges, Timestamp atLeast, BiConsumer<? super Timestamp, Throwable> callback)
+    {
         CoordinateMaxConflict coordinate;
         try
         {
@@ -86,7 +91,12 @@ public class CoordinateMaxConflict extends AbstractCoordinatePreAccept<Timestamp
             long epoch = active.maxEpoch(Long.MIN_VALUE, ActiveEpoch::all, keysOrRanges);
             FullRoute<?> route = node.computeRoute(epoch, keysOrRanges, active);
             Topologies topologies = active.withUnsyncedEpochs(route, epoch, epoch, ALL);
-            coordinate = new CoordinateMaxConflict(node, node.someExclusiveExecutor(), topologies, route, epoch, callback);
+            coordinate = new CoordinateMaxConflict(node, node.someExclusiveExecutor(), topologies, route, epoch, (maxConflict, failure) -> {
+                if (failure != null) callback.accept(null, failure);
+                // a quorum of a later epoch can have agreed transactions that the replicas we asked don't know
+                else if (node.topology().epoch() > active.epoch()) maxConflict(node, keysOrRanges, Timestamp.mergeMax(maxConflict, atLeast), callback);
+                else callback.accept(Timestamp.mergeMax(maxConflict, atLeast), null);
+            });
         }
         catch (Throwable t)
         {
