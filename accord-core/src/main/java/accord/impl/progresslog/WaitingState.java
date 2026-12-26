@@ -441,6 +441,7 @@ abstract class WaitingState extends HomeState
             {
                 set(null, owner, currentlyBlockedUntil, NoneExpected);
                 owner.clearPendingAndActive(Waiting, txnId);
+                clearWaitingRunCounter();
             }
         }
     }
