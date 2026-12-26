@@ -24,6 +24,7 @@ import accord.primitives.Participants;
 import accord.primitives.Ranges;
 import accord.primitives.Seekables;
 import accord.primitives.Timestamp;
+import accord.primitives.Txn;
 
 /**
  * A client-defined update operation (the write equivalent of a query).
@@ -37,6 +38,23 @@ public interface Update extends Sliceable<Update>
     Seekables<?, ?> keys();
     // null is provided only if nothing was read
     Write apply(Timestamp executeAt, @Nullable Data data);
+
+    /**
+     * Invoked to compute the writes of the transaction. Whoever computes them, the result must be the same.
+     */
+    default Write apply(Txn txn, Timestamp executeAt, @Nullable Data data)
+    {
+        return apply(executeAt, data);
+    }
+
+    /**
+     * @return false if this node can't compute the writes of a transaction with this execution time, so it doesn't execute it as a replica
+     */
+    default boolean canApply(Timestamp executeAt)
+    {
+        return true;
+    }
+
     Update slice(Ranges ranges);
     Update intersecting(Participants<?> participants);
     Update merge(Update other);

@@ -918,6 +918,7 @@ public class Commands
     {
         TxnId txnId = command.txnId();
         return executeAtReplica(txnId, command.partialTxn())
+               && (command.partialTxn().update() == null || command.partialTxn().update().canApply(command.executeAt()))
                && !command.participants().executes().isEmpty()
                && safeStore.safeToReadAt(command.executeAt()).containsAll(command.participants().executes())
                && safeStore.commandStore().node().topology().epoch() >= command.executeAt.epoch();

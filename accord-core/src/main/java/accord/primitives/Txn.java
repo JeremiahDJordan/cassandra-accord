@@ -452,7 +452,7 @@ public interface Txn
         if (update == null)
             return new Writes(txnId, executeAt, Keys.EMPTY, null);
 
-        return new Writes(txnId, executeAt, update.keys(), update.apply(executeAt, data));
+        return new Writes(txnId, executeAt, update.keys(), update.apply(this, executeAt, data));
     }
 
     default AsyncChain<Data> read(SafeCommandStore safeStore, Timestamp executeAt, Participants<?> execute)
