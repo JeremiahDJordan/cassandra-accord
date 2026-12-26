@@ -233,6 +233,35 @@ class CoordinateSyncPointTest
         }
     }
 
+    @Test
+    void earlierOwnerLearnsShardDurabilityOfRetiredEpoch() throws Throwable
+    {
+        Node.Id n3 = new Node.Id(3), n4 = new Node.Id(4);
+        Range lost = IntKey.range(4, 8);
+        SortedArrayList<Node.Id> before = new SortedArrayList<>(new Node.Id[] { N1, N2, n3 }), after = new SortedArrayList<>(new Node.Id[] { N1, n3, n4 });
+        Topology t1 = new Topology(1, Utils.shard(IntKey.range(0, 100), before));
+        Topology t2 = new Topology(2, Utils.shard(IntKey.range(0, 4), before), Utils.shard(lost, after), Utils.shard(IntKey.range(8, 100), before));
+        Topology t3 = t2.withEpoch(3);
+        try (MockCluster cluster = MockCluster.builder().nodes(4).topology(t1).build())
+        {
+            Node node1 = cluster.get(1), node2 = cluster.get(2);
+            TxnId syncId = new TxnId(2, node1.now(), 0, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            // node 2 mustn't hear of it from another sync point
+            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), Predicates.alwaysTrue(), message -> message instanceof SetShardDurable && !((SetShardDurable) message).syncPoint.syncId.equals(syncId));
+            cluster.nodes(1, 2, 3, 4).forEach(node -> node.topology().reportTopology(t2));
+            cluster.nodes(1, 2, 3, 4).forEach(node -> node.topology().reportTopology(t3));
+
+            // the store that owned the lost range also has a part of the others
+            CommandStore store = node2.commandStores().unsafeForKey(IntKey.routing(1));
+            node2.topology().onEpochRetired(t1.ranges(), 2);
+            Assertions.assertEquals(3, node2.topology().minEpoch());
+
+            RangeRoute route = (RangeRoute) node1.computeRoute(syncId, Ranges.of(lost));
+            node1.send(N2, new SetShardDurable(new MinimalSyncPoint(syncId, syncId, route), Universal), null);
+            Utils.spinUntilSuccess(() -> Assertions.assertTrue(store.unsafeGetRedundantBefore().min(Ranges.of(lost), bounds -> bounds.maxBound(SHARD_APPLIED)).compareTo(syncId) >= 0));
+        }
+    }
+
     private static TxnId awaitApplied(Node node, Range removed)
     {
         var await = CoordinateSyncPoint.exclusive(node, new TxnId(1, node.now(), 0, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, node.id()), Ranges.single(removed))
