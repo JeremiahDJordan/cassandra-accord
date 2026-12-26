@@ -140,7 +140,7 @@ public class CoordinateTransaction extends CoordinatePreAccept<Result>
             // TODO (expected): calculate this per shard?
             if (node.agent().hardReject(count, oks.size()))
             {
-                finishWithFailure(Rejected.rejected(node.agent(), txnId, scope.homeKey()));
+                finishWithFailure(Rejected.overloaded(node.agent(), txnId, scope.homeKey()));
                 return;
             }
             executeAt = executeAt.removeFlag(SOFT_REJECT);
