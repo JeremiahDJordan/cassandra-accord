@@ -720,8 +720,10 @@ public abstract class InMemoryCommandStore extends CommandStore
         @Override
         protected SafeCommand maybeCleanup(SafeCommand safeCommand)
         {
+            // the command can have been updated by this operation without having been touched
+            boolean isModified = safeCommand.isModified();
             SafeCommand result = super.maybeCleanup(safeCommand);
-            if (((InMemorySafeCommand)result).touch())
+            if (((InMemorySafeCommand)result).touch() && !isModified)
                 commandStore().onRead(result.current());
             return result;
         }
@@ -731,8 +733,10 @@ public abstract class InMemoryCommandStore extends CommandStore
         {
             if (((InMemorySafeCommand)safeCommand).touch())
             {
+                boolean isModified = safeCommand.isModified();
                 SafeCommand result = super.maybeCleanup(safeCommand, safeCommand.current().participants());
-                commandStore().onRead(result.current());
+                if (!isModified)
+                    commandStore().onRead(result.current());
                 safeCommand = result;
             }
             return super.maybeCleanup(safeCommand, supplemental);
