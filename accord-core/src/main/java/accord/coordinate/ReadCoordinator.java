@@ -135,9 +135,9 @@ public abstract class ReadCoordinator<Result, Reply extends accord.messages.Repl
     }
 
     /**
-     * Whether we need data from the replicas. If not, we also ask those that are catching up.
+     * Whether to leave out the replicas that are catching up. If not, we ask them once no other replica can answer.
      */
-    protected boolean needsData()
+    protected boolean needsReadable()
     {
         return true;
     }
@@ -146,7 +146,7 @@ public abstract class ReadCoordinator<Result, Reply extends accord.messages.Repl
     @Override
     protected boolean permitUnreadable(Id replica)
     {
-        return !needsData() && !node.topology().current().staleIds().contains(replica);
+        return !needsReadable() && !node.topology().current().staleIds().contains(replica);
     }
 
     protected abstract Action process(Id from, Reply reply);

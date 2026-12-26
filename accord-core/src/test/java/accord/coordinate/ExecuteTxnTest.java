@@ -71,9 +71,9 @@ public class ExecuteTxnTest
     }
 
     @Test
-    public void unreadableReplicasAreNotAskedForData()
+    public void unreadableReplicasExecuteWithRead() throws Exception
     {
-        assertExhausted(writeTxn(KEYS), idList());
+        execute(writeTxn(KEYS), idList());
     }
 
     @Test

@@ -268,11 +268,11 @@ public class ExecuteTxn extends ReadCoordinator<Result, ReadReply>
         }
     }
 
-    // without a read, the reply only says that the replica could execute the transaction, and which hlc it requires
+    // a replica that is catching up only replies once it has applied the dependencies, and reports the ranges it can't read
     @Override
-    protected boolean needsData()
+    protected boolean needsReadable()
     {
-        return !txn.read().keys().isEmpty();
+        return false;
     }
 
     @Override

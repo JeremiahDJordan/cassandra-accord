@@ -87,7 +87,7 @@ public abstract class CheckShards<R, U extends Participants<?>> extends ReadCoor
     }
 
     @Override
-    protected boolean needsData()
+    protected boolean needsReadable()
     {
         return false;
     }

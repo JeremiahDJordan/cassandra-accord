@@ -124,7 +124,7 @@ public class SynchronousRecoverAwait extends ReadCoordinator<InferredFastPath, R
     }
 
     @Override
-    protected boolean needsData()
+    protected boolean needsReadable()
     {
         return false;
     }
