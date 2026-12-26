@@ -18,6 +18,8 @@
 
 package accord.local.durability;
 
+import java.util.concurrent.TimeUnit;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -25,6 +27,7 @@ import accord.api.MessageSink;
 import accord.api.ProgressLog.NoOpProgressLog;
 import accord.api.Scheduler;
 import accord.coordinate.CoordinationAdapter;
+import accord.coordinate.Timeout;
 import accord.impl.DefaultLocalListeners;
 import accord.impl.DefaultRemoteListeners;
 import accord.impl.DefaultTimeouts;
@@ -33,6 +36,8 @@ import accord.impl.IntKey;
 import accord.impl.SizeOfIntersectionSorter;
 import accord.impl.TestAgent;
 import accord.impl.basic.InMemoryJournal;
+import accord.impl.basic.PendingQueue;
+import accord.impl.basic.RandomDelayQueue;
 import accord.impl.mock.MockCluster;
 import accord.impl.mock.MockStore;
 import accord.impl.mock.MockTopologyService;
@@ -48,8 +53,11 @@ import accord.primitives.Ranges;
 import accord.primitives.TxnId;
 import accord.topology.Topology;
 import accord.utils.DefaultRandom;
+import accord.utils.QueueScheduler;
 import accord.utils.RandomSource;
+import accord.utils.async.AsyncChain;
 import accord.utils.async.AsyncChainUtils;
+import accord.utils.async.AsyncChains;
 
 import static accord.Utils.idList;
 import static accord.Utils.shard;
@@ -61,11 +69,14 @@ public class ShardDurabilityTest
     private static final Range LOW = IntKey.range(0, 50);
     private static final Range HIGH = IntKey.range(50, 100);
 
+    private final RefusingAgent agent = new RefusingAgent();
+    private final PendingQueue queue = new RandomDelayQueue(new DefaultRandom(1));
+
     @Test
     public void testSchedulerOfReturningShardKeepsRunning()
     {
         Topology whole = new Topology(1, shard(ALL, idList(1, 2, 3)));
-        Node node = createNode(whole);
+        Node node = createNode(whole, new TestAgent(new MockCluster.Clock(100)), Scheduler.NEVER_RUN_SCHEDULED);
         ShardDurability durability = new ShardDurability(node);
         durability.updateTopology(whole);
         durability.updateTopology(new Topology(2, shard(LOW, idList(1, 2, 3)), shard(HIGH, idList(1, 2, 3))));
@@ -87,7 +98,7 @@ public class ShardDurabilityTest
     public void testAdhocRequestAfterSchedulerStopped()
     {
         Topology topology = new Topology(1, shard(ALL, idList(1, 2, 3)));
-        Node node = createNode(topology);
+        Node node = createNode(topology, new TestAgent(new MockCluster.Clock(100)), Scheduler.NEVER_RUN_SCHEDULED);
         ShardDurability durability = new ShardDurability(node);
         durability.start();
 
@@ -105,6 +116,143 @@ public class ShardDurabilityTest
         Assertions.assertTrue(found, "live request was not scheduled");
     }
 
+    @Test
+    public void testRequestDoesNotWaitForBackoffOfBackgroundSyncPoint()
+    {
+        ShardDurability durability = createDurability();
+        agent.refuse = 1;
+        runUntilAttempt(1);
+        Assertions.assertNull(requestedBy(durability));
+
+        durability.request(request("live"));
+        Assertions.assertEquals("live", requestedBy(durability));
+        Assertions.assertEquals(2, agent.attempts);
+
+        // the next attempt of the background one must not come in between
+        run(TimeUnit.MINUTES.toMillis(5));
+        Assertions.assertEquals("live", requestedBy(durability));
+        Assertions.assertEquals(2, agent.attempts);
+    }
+
+    @Test
+    public void testWaitingRequestStartsWhenBackgroundSyncPointFails()
+    {
+        ShardDurability durability = createDurability();
+        // the first background sync point goes before the request
+        agent.refuse = 1;
+        durability.request(request("live"));
+        Assertions.assertEquals("live", requestedBy(durability));
+        Assertions.assertEquals(2, agent.attempts);
+    }
+
+    @Test
+    public void testFinishedRequestIsNotRetried()
+    {
+        ShardDurability durability = createDurability();
+        // the background sync point fails first, then that of the request, which times out meanwhile
+        DurabilityRequest request = request("first");
+        agent.refuse = 2;
+        agent.onLastRefusal = request::timeout;
+        durability.request(request);
+        assertBackgroundIsActive(durability);
+        Assertions.assertEquals(3, agent.attempts);
+    }
+
+    @Test
+    public void testRequestThatFinishesDuringItsBackoffIsNotRetried()
+    {
+        ShardDurability durability = createDurability();
+        DurabilityRequest request = request("first");
+        agent.refuse = 2;
+        durability.request(request);
+        Assertions.assertEquals("first", requestedBy(durability));
+
+        request.timeout();
+        runUntilAttempt(3);
+        assertBackgroundIsActive(durability);
+    }
+
+    @Test
+    public void testFinishedRequestDoesNotEndBackoffOfBackgroundSyncPoint()
+    {
+        ShardDurability durability = createDurability();
+        agent.refuse = 1;
+        runUntilAttempt(1);
+
+        DurabilityRequest request = request("first");
+        request.timeout();
+        durability.request(request);
+        Assertions.assertEquals(1, agent.attempts);
+
+        runUntilAttempt(2);
+        assertBackgroundIsActive(durability);
+    }
+
+    private static class RefusingAgent extends TestAgent
+    {
+        int attempts, refuse;
+        Runnable onLastRefusal = () -> {};
+
+        RefusingAgent()
+        {
+            super(new MockCluster.Clock(100));
+        }
+
+        @Override
+        public AsyncChain<TxnId> awaitStaleId(Node node, TxnId staleId, boolean isRequested)
+        {
+            ++attempts;
+            if (refuse == 0)
+                return super.awaitStaleId(node, staleId, isRequested);
+
+            if (--refuse == 0)
+                onLastRefusal.run();
+            return AsyncChains.failure(Timeout.unsafeTimeout(staleId, null));
+        }
+    }
+
+    private void run(long millis)
+    {
+        long until = queue.nowInMillis() + millis;
+        while (queue.nowInMillis() < until)
+            ((Runnable) queue.poll()).run();
+    }
+
+    private void runUntilAttempt(int attempt)
+    {
+        while (agent.attempts < attempt)
+            ((Runnable) queue.poll()).run();
+        Assertions.assertEquals(attempt, agent.attempts);
+    }
+
+    private ShardDurability createDurability()
+    {
+        Topology topology = new Topology(1, shard(ALL, idList(1, 2, 3)));
+        ShardDurability durability = new ShardDurability(createNode(topology, agent, new QueueScheduler(ID1.id, queue)));
+        durability.updateTopology(topology);
+        durability.start();
+        return durability;
+    }
+
+    /**
+     * The part that failed first is tried again
+     */
+    private static void assertBackgroundIsActive(ShardDurability durability)
+    {
+        ShardDurability.ImmutableView view = durability.immutableView();
+        Assertions.assertTrue(view.advance());
+        Assertions.assertNull(view.requestedBy());
+        Assertions.assertNotNull(view.active());
+        Assertions.assertEquals(0, view.activeIndex());
+    }
+
+    private static Object requestedBy(ShardDurability durability)
+    {
+        ShardDurability.ImmutableView view = durability.immutableView();
+        Assertions.assertTrue(view.advance());
+        return view.requestedBy();
+    }
+
     private static DurabilityRequest timedOut(String requestedBy)
     {
         DurabilityRequest request = request(requestedBy);
@@ -118,7 +266,7 @@ public class ShardDurabilityTest
         return new DurabilityRequest(requestedBy, null, TxnId.NONE, Ranges.of(IntKey.range(10, 20)), level, 0, Long.MAX_VALUE);
     }
 
-    private static Node createNode(Topology topology)
+    private static Node createNode(Topology topology, TestAgent agent, Scheduler scheduler)
     {
         MockCluster.Clock clock = new MockCluster.Clock(100);
         RandomSource random = new DefaultRandom();
@@ -127,7 +275,7 @@ public class ShardDurabilityTest
                              clock, new AtomicUniqueTime(clock),
                              () -> store,
                              new ShardDistributor.EvenSplit(1, ignore -> new IntKey.Splitter()),
-                             new TestAgent(clock), random.fork(), Scheduler.NEVER_RUN_SCHEDULED,
+                             agent, random.fork(), scheduler,
                              SizeOfIntersectionSorter.SUPPLIER, DefaultRemoteListeners::new,
                              time -> new DefaultTimeouts(time, Runnable::run),
                              ignore -> ignore2 -> new NoOpProgressLog(),
