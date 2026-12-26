@@ -263,6 +263,19 @@ public interface ExecutionContext
         @Override public ExecutionContext wrapped() { return wrapped; }
     }
 
+    /**
+     * For work that registers or notifies a transaction that waits, where nothing else does so again if it is dropped
+     */
+    static ExecutionContext unstoppable(ExecutionContext context)
+    {
+        return new Wrapped()
+        {
+            @Override public ExecutionContext wrapped() { return context; }
+            @Override public boolean isUnstoppable() { return true; }
+            @Override public String toString() { return describe(); }
+        };
+    }
+
     static ExecutionContext contextFor(@Nullable TxnId primary, @Nullable TxnId additional, Unseekables<?> keys, LoadKeys loadKeys, FindKeys findKeys, String reason)
     {
         Invariants.require(primary == null ? additional == null : !primary.equals(additional));
