@@ -60,7 +60,7 @@ public class SetShardDurable extends NoWaitRequest<Route<?>, SimpleReply>
         node.markDurable(syncPoint.route.toRanges(), syncIdWithFlags, durability.compareTo(Universal) >= 0 ? syncIdWithFlags : TxnId.NONE)
         .invoke((success, fail) -> {
             if (fail != null) node.reply(replyTo, replyContext, null, fail, tracing());
-            else node.commandStores().mapReduceConsume(waitForEpoch(), waitForEpoch(), this);
+            else node.commandStores().mapReduceConsume(Long.MIN_VALUE, waitForEpoch(), this);
         });
         return null;
     }

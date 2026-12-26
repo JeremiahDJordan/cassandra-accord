@@ -695,7 +695,7 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
 
         static Ranges withoutRetired(Bounds bounds, @Nonnull Ranges notRetired)
         {
-            return withoutRetired(bounds, notRetired, b -> b.maxBound(SHARD_APPLIED));
+            return withoutRetired(bounds, notRetired, b -> b.maxBoundBoth(SHARD_APPLIED, LOCALLY_SYNCED));
         }
 
         static Ranges withoutLocallyRetired(Bounds bounds, @Nonnull Ranges notRetired)
