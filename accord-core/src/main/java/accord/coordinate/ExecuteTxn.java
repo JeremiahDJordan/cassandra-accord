@@ -268,6 +268,13 @@ public class ExecuteTxn extends ReadCoordinator<Result, ReadReply>
         }
     }
 
+    // without a read, the reply only says that the replica could execute the transaction, and which hlc it requires
+    @Override
+    protected boolean needsData()
+    {
+        return !txn.read().keys().isEmpty();
+    }
+
     @Override
     protected void start(List<Id> readFrom)
     {
