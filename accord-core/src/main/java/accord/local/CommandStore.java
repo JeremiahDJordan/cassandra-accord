@@ -71,6 +71,7 @@ import accord.primitives.Status.Durability.HasOutcome;
 import accord.primitives.Timestamp;
 import accord.primitives.TxnId;
 import accord.primitives.Unseekables;
+import accord.topology.ActiveEpoch;
 import accord.topology.EpochReady;
 import accord.utils.DeterministicIdentitySet;
 import accord.utils.Invariants;
@@ -176,9 +177,8 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
     static class WaitingOnVisibility
     {
         final SettableResult<Void> whenDone;
-        final Ranges allRanges;
         final TxnId min;
-        Ranges waitingOn, waitingOnDurable;
+        Ranges allRanges, waitingOn, waitingOnDurable;
 
         // for testing only
         volatile boolean invalid;
@@ -188,6 +188,13 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
             this.whenDone = whenDone;
             this.min = min;
             this.allRanges = this.waitingOn = this.waitingOnDurable = ranges;
+        }
+
+        void add(Ranges ranges)
+        {
+            allRanges = allRanges.with(ranges);
+            waitingOn = waitingOn.with(ranges);
+            waitingOnDurable = waitingOnDurable.with(ranges);
         }
     }
     private final TreeMap<TxnId, WaitingOnVisibility> waitingOnVisibility = new TreeMap<>();
@@ -749,21 +756,30 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
     AsyncResult<Void> readyToCoordinate(Ranges ranges, long epoch)
     {
         TxnId min = TxnId.max(TxnId.minForEpoch(epoch), redundantBefore.max(ranges, b -> b == null ? TxnId.NONE : b.maxBound(UNREADY)));
-        if (ranges.isEmpty() || redundantBefore.min(ranges, Bounds::locallyWitnessedBefore).compareTo(min) >= 0)
+        Ranges remaining = redundantBefore.removeWitnessed(min, ranges);
+        if (remaining.isEmpty())
             return DONE;
 
-        Ranges remaining = redundantBefore.removeWitnessed(min, ranges);
-        Invariants.require(!remaining.isEmpty(), "%s has nothing left to witness before %s in %s", this, min, ranges);
-
-        SettableResult<Void> whenDone = new SettableWithDescription<>(this + " is ready to coordinate " + ranges + " after " + min);
-        WaitingOnVisibility sync = new WaitingOnVisibility(whenDone, min, remaining);
+        WaitingOnVisibility sync;
         synchronized (waitingOnVisibility)
         {
-            WaitingOnVisibility prev = waitingOnVisibility.putIfAbsent(min, sync);
-            Invariants.require(prev == null, "%s is already waiting on visibility for %s: %s", this, min, prev == null ? null : prev.whenDone);
+            sync = waitingOnVisibility.get(min);
+            if (sync == null)
+            {
+                sync = new WaitingOnVisibility(new SettableWithDescription<>(this + " is ready to coordinate " + ranges + " after " + min), min, remaining);
+                waitingOnVisibility.put(min, sync);
+            }
+            else
+            {
+                // replayed epochs have the same bound if a bootstrap began after them
+                remaining = remaining.without(sync.allRanges);
+                if (remaining.isEmpty())
+                    return sync.whenDone;
+                sync.add(remaining);
+            }
         }
-        ensureReadyToCoordinate(min, ranges, sync, 0);
-        return whenDone;
+        ensureReadyToCoordinate(min, remaining, sync, 0);
+        return sync.whenDone;
     }
 
     private void ensureReadyToCoordinate(TxnId min, Ranges ranges, WaitingOnVisibility waiting, int attempts)
@@ -775,37 +791,38 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
 
     private void onReadyToCoordinateDurabilityResult(String id, Ranges ranges, WaitingOnVisibility waiting, TxnId min, Throwable fail, long deferredIfAwaitingDurabilityMicros, int attempts)
     {
-        if (waiting.invalid)
+        if (waiting.invalid || waiting.whenDone.isDone())
             return;
 
         Ranges notRetired = redundantBefore.removeLocallyRetired(ranges);
-        Ranges retired = ranges.without(notRetired);
+        // we no longer get a sync point for ranges that we only own in retired epochs
+        Ranges owned = rangesForEpoch.currentRanges();
+        for (ActiveEpoch epoch : node.topology().active())
+            owned = owned.with(rangesForEpoch.allAt(epoch.epoch()).without(epoch.retired()));
+        notRetired = notRetired.slice(owned, Minimal);
         Ranges remaining = redundantBefore.removeWitnessed(min, notRetired);
+        Ranges retiredOrWitnessed = ranges.without(remaining);
 
-        if (!retired.isEmpty())
-        {
-            logger.info("{}, Failed to close {} for ranges {}, but some are retired; marking these as synced.", this, id, ranges, fail);
-            execute((Empty)() -> "Mark Retired Ranges Synced", safeStore -> {
-                markVisibleInternal(safeStore, min, retired, "(Retired)");
-            }, agent);
-        }
-        else if (remaining.isEmpty())
+        if (!retiredOrWitnessed.isEmpty())
         {
             if (fail != null)
-                logger.info("{}, Failed to close {} for ranges {}, but none remaining. Aborting.", this, id, ranges, fail);
+                logger.info("{}, Failed to close {} for ranges {}, but {} are retired or witnessed; marking these as synced.", this, id, ranges, retiredOrWitnessed, fail);
+            execute((Empty)() -> "Mark Retired Or Witnessed Ranges Synced", safeStore -> {
+                markVisibleInternal(safeStore, min, retiredOrWitnessed, "(Retired or witnessed)");
+            }, agent);
+        }
+
+        Ranges waitingOn;
+        synchronized (waitingOnVisibility)
+        {
+            waitingOn = waiting.waitingOn;
+            remaining = remaining.slice(waiting.waitingOnDurable, Minimal);
         }
 
         if (!remaining.isEmpty())
         {
-            Ranges waitingOn, waitingOnDurable;
-            synchronized (waitingOnVisibility)
-            {
-                waitingOn = waiting.waitingOn;
-                waitingOnDurable = waiting.waitingOnDurable;
-            }
-
             long cycleTimeMicros = node.durability().shards().shardCycleTimeMicros();
-            if (waitingOn.isEmpty() && waitingOnDurable.containsAll(remaining) && deferredIfAwaitingDurabilityMicros < cycleTimeMicros * 2)
+            if (!waitingOn.intersects(remaining) && deferredIfAwaitingDurabilityMicros < cycleTimeMicros * 2)
             {
                 // schedule this check for later, to give durability some time to run
                 long deferMicros = deferredIfAwaitingDurabilityMicros * 2;
@@ -817,7 +834,8 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
             }
             if (fail != null) logger.error("{} Failed to close {} for ranges {}. Retrying.", this, id, remaining, fail);
             else logger.error("{} Durability request completed successfully, but still awaiting visibility for ranges: {} on {}. Retrying.", this, remaining, id);
-            node.scheduler().once(() -> ensureReadyToCoordinate(min, remaining, waiting, attempts + 1), 30L, SECONDS);
+            Ranges retry = remaining;
+            node.scheduler().once(() -> ensureReadyToCoordinate(min, retry, waiting, attempts + 1), 30L, SECONDS);
         }
     }
 
@@ -999,6 +1017,16 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
                     e.getValue().waitingOn = e.getValue().waitingOn.with(unmark);
             }
         }
+    }
+
+    /**
+     * There is nothing to coordinate any more for ranges that no longer exist
+     */
+    final AsyncResult<Void> markDropped(long epoch, Ranges ranges)
+    {
+        return execute((Empty)() -> "Mark Dropped Ranges Synced", safeStore -> {
+            markVisibleInternal(safeStore, TxnId.minForEpoch(epoch), ranges, "(Dropped)");
+        });
     }
 
     protected final void markVisible(SafeCommandStore safeStore, TxnId syncId, Ranges ranges)
