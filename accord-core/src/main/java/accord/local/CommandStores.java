@@ -1001,6 +1001,9 @@ public abstract class CommandStores implements AsyncExecutorFactory
             for (Ranges addRanges : shardDistributor.split(added))
             {
                 RangesForEpoch rangesForEpoch = new RangesForEpoch(epoch, addRanges);
+                // after a restart nextId can be the id of a deleted store, whose saved state is still in the journal
+                while (journal.loadRangesForEpoch(nextId) != null)
+                    ++nextId;
                 ShardHolder shard = new ShardHolder(supplier.create(nextId++, rangesForEpoch), previouslyOwned.regains(addRanges, epoch));
                 shard.ranges = rangesForEpoch;
                 bootstrapUpdates.add(() -> EpochReady.all(epoch, shard.store.execute((ExecutionContext.Empty)() -> "Saving RangesForEpoch to journal for " + shard.store, safeStore -> {
