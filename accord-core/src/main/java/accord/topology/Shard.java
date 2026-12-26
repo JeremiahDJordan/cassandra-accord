@@ -114,11 +114,18 @@ public class Shard
 
     /**
      * The fewest replicas that overlap with every original slow quorum, and can rule out that an original fast quorum
-     * has decided another transaction (see {@link #fastQuorumSize(int, int, int, int)})
+     * has decided another transaction (see {@link #fastQuorumSize(int, int, int, int)}).
+     *
+     * If a node of the electorate is hard removed, they also have to overlap with the replicas that applied the sync point
+     * of a bootstrap, of which it can have been one. These are only half of an even number of replicas, but may be the only
+     * ones to know a transaction from before. A node outside the electorate doesn't count as one of them, see
+     * {@link #countsForMinorityQuorum(Id)}. With two replicas there is no third one that could miss the transaction.
      */
     private int minRecoveryQuorumSize()
     {
         int min = rf - slowQuorumSize(rf) + 1;
+        if (rf > 2 && !notInFastPath.containsAll(hardRemoved))
+            min = slowQuorumSize(rf);
         min = Math.max(min, rf + fastPathElectorateSize - 2 * simpleFastQuorumSize + 1);
         min = Math.max(min, rf + fastPathElectorateSize - 2 * privilegedWithoutDepsFastQuorumSize);
         return Math.max(min, rf + fastPathElectorateSize - 2 * privilegedWithDepsFastQuorumSize - 1);
@@ -141,11 +148,20 @@ public class Shard
     }
 
     /**
-     * Enough replicas that are not hard removed to overlap with every later quorum
+     * Enough replicas that are not hard removed to overlap with every later quorum, see {@link #minRecoveryQuorumSize()}
      */
     public final int minorityQuorumSize()
     {
         return (rf - hardRemoved.size() + 1) / 2;
+    }
+
+    /**
+     * With an even number of replicas, the later quorums can be smaller if only nodes outside the electorate are hard removed.
+     * They then only overlap with a minority quorum without these nodes.
+     */
+    public final boolean countsForMinorityQuorum(Id node)
+    {
+        return (rf & 1) == 1 || !notInFastPath.contains(node) || !notInFastPath.containsAll(hardRemoved);
     }
 
     public boolean electorateIsSubset()

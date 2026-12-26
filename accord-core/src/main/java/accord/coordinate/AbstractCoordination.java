@@ -219,12 +219,7 @@ public abstract class AbstractCoordination<P extends Participants<?>, Result, Re
                         Invariants.require(replyState[i] == null);
 
                         NodeStatus nodeStatus = topologies.status(to);
-                        if (to.equals(node.id()) && topologies.current().hardRemovedIds().contains(to))
-                        {
-                            // the quorum has been reduced on the promise that we don't vote
-                            nodeStatus = UNAVAILABLE;
-                        }
-                        else if (nodeStatus.isFaulty() && to.equals(node.id()))
+                        if (nodeStatus.isFaulty() && to.equals(node.id()) && !topologies.current().hardRemovedIds().contains(to))
                         {
                             // don't drop self-addressed messages; this is generally sensible, but in particular
                             // helps us achieve KnownToSelf statuses promptly on startup/rebootstrap that are necessary for progress

@@ -62,6 +62,7 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
         protected final SortedListSet<Node.Id> including;
         protected final SortedArrayList<Node.Id> ineligible;
         protected final IntHashSet ineligibleSet;
+        protected int minorityQuorumSuccesses;
         protected int waitingOnSuccess;
         protected int waitingOn;
 
@@ -96,6 +97,8 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
                 return onFailure(from);
 
             including.add(from);
+            if (shard.countsForMinorityQuorum(from))
+                ++minorityQuorumSuccesses;
             if (!ineligibleSet.contains(from.id))
                 --waitingOnSuccess;
             return onResponse(including.size() == shard.slowQuorumSize);
@@ -125,7 +128,7 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
 
         public boolean hasMinorityQuorumSuccess()
         {
-            return including.size() >= Math.min(shard.minorityQuorumSize(), eligible());
+            return minorityQuorumSuccesses >= Math.min(shard.minorityQuorumSize(), eligible());
         }
 
         private int eligible()

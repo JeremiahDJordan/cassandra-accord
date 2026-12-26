@@ -51,7 +51,12 @@ public class FetchDurableBefore extends AbstractCoordination<Ranges, DurableBefo
     void start()
     {
         super.start();
-        contact((i1, i2) -> new GetDurableBefore(), id -> !node.id().equals(id));
+        // contact() records a failure then
+        boolean isHardRemoved = tracker.topologies().current().hardRemovedIds().contains(node.id());
+        contact((i1, i2) -> new GetDurableBefore(), id -> !node.id().equals(id) || isHardRemoved);
+        if (isHardRemoved)
+            return;
+
         executor.executeMaybeImmediately(() -> {
             markSelfContacted();
             onSuccess(node.id(), new DurableBeforeReply(node.durableBefore()));

@@ -311,4 +311,11 @@ public class ReadTrackerTest
         tracker.trySendMore(Set::add, actual);
         Assertions.assertEquals(expect, actual);
     }
+
+    @Test
+    void hardRemovedNodeIsNotRead()
+    {
+        ReadTracker tracker = new TestReadTracker(topologies(topology(topology.get(0)).withHardRemoved(idList(1))));
+        Assertions.assertEquals(idList(2, 3), idList(tracker.candidates.stream().mapToInt(id -> id.id).sorted().toArray()));
+    }
 }

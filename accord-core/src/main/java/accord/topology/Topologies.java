@@ -290,7 +290,8 @@ public interface Topologies extends TopologySorter
         @Override
         public NodeStatus status(Id node)
         {
-            return sorter.status(node);
+            // the quorums are smaller on the promise that it doesn't vote
+            return current().hardRemovedIds().contains(node) ? NodeStatus.UNAVAILABLE : sorter.status(node);
         }
     }
 
@@ -481,7 +482,8 @@ public interface Topologies extends TopologySorter
         @Override
         public NodeStatus status(Id node)
         {
-            return sorter.status(node);
+            // the quorums are smaller on the promise that it doesn't vote
+            return current().hardRemovedIds().contains(node) ? NodeStatus.UNAVAILABLE : sorter.status(node);
         }
 
         @Override
