@@ -836,7 +836,8 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
         }
 
         /**
-         * As {@link #isRetired()}, but also false if we haven't applied everything from before the loss, as we were still bootstrapping
+         * As {@link #isRetired()}, but also false if we haven't applied everything from before the loss, as we were still bootstrapping.
+         * Once true it stays true, as merging another bound into ours, also an UNREADY one, never removes a status from those we have.
          */
         public boolean isRetiredAndApplied()
         {
@@ -925,7 +926,7 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
         lostRanges = extractRanges(values, Bounds::hasLostOwnership);
         TxnId maxUnready = TxnId.NONE, maxGcBefore = TxnId.NONE, maxShardAppliedBefore = TxnId.NONE;
         TxnId minShardAndLocallyRedundantBefore = TxnId.MAX, minGcBefore = TxnId.MAX;
-        long minGcHlcBefore = Long.MAX_VALUE;
+        long minGcHlcBefore = Long.MAX_VALUE, maxGcHlcBefore = 0;
         long maxStartEpoch = 0, minEndEpoch = Long.MAX_VALUE;
         for (Bounds bounds : values)
         {
@@ -941,9 +942,14 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
                 TxnId gcBefore = bounds.maxBound(GC_BEFORE);
                 if (gcBefore.compareTo(maxGcBefore) > 0)
                     maxGcBefore = gcBefore;
-                if (gcBefore.compareTo(minGcBefore) < 0)
-                    minGcBefore = gcBefore;
-                minGcHlcBefore = Math.min(gcBefore.hlc(), minGcHlcBefore);
+                maxGcHlcBefore = Math.max(gcBefore.hlc(), maxGcHlcBefore);
+                // the bounds of a range we have lost don't advance once it is retired, and we no longer need its transactions
+                if (!bounds.isRetiredAndApplied())
+                {
+                    if (gcBefore.compareTo(minGcBefore) < 0)
+                        minGcBefore = gcBefore;
+                    minGcHlcBefore = Math.min(gcBefore.hlc(), minGcHlcBefore);
+                }
             }
             {
                 TxnId shardAndLocallyRedundantBefore = bounds.shardAndLocallyRedundantBefore();
@@ -959,7 +965,12 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
                 minEndEpoch = bounds.endEpoch;
         }
 
-        Invariants.require(minGcHlcBefore < Long.MAX_VALUE);
+        // the minimum must never go down, else we would take what we have expunged for undecided
+        if (minGcHlcBefore == Long.MAX_VALUE)
+        {
+            minGcBefore = maxGcBefore;
+            minGcHlcBefore = maxGcHlcBefore;
+        }
         this.maxUnready = maxUnready;
         this.maxShardAppliedBefore = maxShardAppliedBefore;
         this.maxGcBefore = maxGcBefore;
