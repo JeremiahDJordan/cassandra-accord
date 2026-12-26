@@ -33,6 +33,7 @@ import javax.annotation.Nullable;
 import com.google.common.collect.Sets;
 
 import accord.api.Agent;
+import accord.api.Journal;
 import accord.api.Key;
 import accord.api.MessageSink;
 import accord.api.TopologyService;
@@ -190,6 +191,11 @@ public class Utils
 
     public static Node createNode(Node.Id nodeId, TopologyService topologyService, MessageSink messageSink, MockCluster.Clock clock, Agent agent, @Nullable ShardDistributor shardDistributor)
     {
+        return createNode(nodeId, topologyService, messageSink, clock, agent, shardDistributor, new InMemoryJournal(nodeId, new DefaultRandom()));
+    }
+
+    public static Node createNode(Node.Id nodeId, TopologyService topologyService, MessageSink messageSink, MockCluster.Clock clock, Agent agent, @Nullable ShardDistributor shardDistributor, Journal journal)
+    {
         if (shardDistributor == null)
             shardDistributor = new ShardDistributor.EvenSplit(8, ignore -> new IntKey.Splitter());
 
@@ -213,7 +219,7 @@ public class Utils
                              InMemoryCommandStores.Synchronized::new,
                              new CoordinationAdapter.DefaultFactory(),
                              DurableBefore.NOOP_PERSISTER,
-                             new InMemoryJournal(nodeId, randomSource));
+                             journal);
         awaitUninterruptibly(node.unsafeStart());
         return node;
     }
