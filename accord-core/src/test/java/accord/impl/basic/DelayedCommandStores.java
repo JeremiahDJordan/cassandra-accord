@@ -106,9 +106,9 @@ public class DelayedCommandStores extends InMemoryCommandStores.SingleThread
             Invariants.nonNull(commandStore, "Each set of ranges should have a corresponding command store, but %d did not:(%s)",
                                ranges, Arrays.toString(shards))
                       .restore();
-            Invariants.require(previouslyOwned.regains(ranges.currentRanges()).equals(regainingRanges));
+            Invariants.require(previouslyOwned.regains(ranges.all(), ranges.epochAtIndex(0)).equals(regainingRanges));
             commandStore.loadRangesForEpoch(ranges);
-            ShardHolder shard = new ShardHolder(commandStore, ranges, previouslyOwned.regains(ranges.currentRanges()));
+            ShardHolder shard = new ShardHolder(commandStore, ranges, previouslyOwned.regains(ranges.all(), ranges.epochAtIndex(0)));
             shards[i++] = shard;
         }
         Arrays.sort(shards, Comparator.comparingInt(shard -> shard.store.id()));
