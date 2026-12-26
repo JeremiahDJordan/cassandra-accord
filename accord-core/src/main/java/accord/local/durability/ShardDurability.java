@@ -50,7 +50,6 @@ import accord.primitives.TxnId;
 import accord.topology.Shard;
 import accord.topology.Topology;
 import accord.utils.Invariants;
-import accord.utils.async.Cancellable;
 import org.agrona.BitUtil;
 
 import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
@@ -123,7 +122,10 @@ public class ShardDurability
         DurableBefore.Entry cycleMin = DurableBefore.Entry.NONE;
         int retries, successesSinceTimeout;
 
-        Cancellable scheduled;
+        /**
+         * the next attempt for active, while it waits for its delay; null while an attempt is running
+         */
+        Scheduled scheduled;
 
         Ranges active;
         DurabilityRequest activeRequest;
@@ -206,10 +208,7 @@ public class ShardDurability
             if (active != null)
                 return;
 
-            while (waiting != null && waiting.request.isDone())
-                waiting = waiting.next;
-
-            if (waiting != null && (activeIndex >= 0 || nextIndex == nextToIndex))
+            if (hasWaiting() && (activeIndex >= 0 || nextIndex == nextToIndex))
             {
                 activeIndex = -1;
                 activeRequest = waiting.request;
@@ -365,18 +364,48 @@ public class ShardDurability
                 currentSplits = Math.min(currentSplits * 2, maxSplits);
                 logger.info("Increased numberOfSplits to {} for shard {}", currentSplits, shard.range);
             }
+            if (activeRequest == null ? hasWaiting() : activeRequest.isDone())
+            {
+                startNext();
+                return;
+            }
+
             long retryDelay = activeRequest != null
                               ? node.agent().retrySyncPointDelay(node, retries, MICROSECONDS)
                               : node.agent().retryBackgroundSyncPointDelay(node, retries, nodeOffset, shard.rf(), MICROSECONDS);
             if (activeRequest != null) logger.info("Retrying {} for {} in {}s", ranges, activeRequest.requestedBy, String.format("%.2f", retryDelay/1000_000.0));
             else logger.debug("Retrying {} in {}s", ranges, String.format("%.2f", retryDelay/1000_000.0));
+            Ranges retrying = active;
             scheduled = node.scheduler().selfRecurring(() -> {
                 synchronized (this)
                 {
+                    // a request may have started while we waited for the lock
+                    if (active != retrying)
+                        return;
+
                     scheduled = null;
                     start();
                 }
             }, retryDelay, MICROSECONDS);
+        }
+
+        private boolean hasWaiting()
+        {
+            while (waiting != null && waiting.request.isDone())
+                waiting = waiting.next;
+            return waiting != null;
+        }
+
+        /**
+         * Gives up what is active, to let others go first; if it is part of the cycle it starts over later
+         */
+        private void startNext()
+        {
+            if (activeIndex >= 0)
+                nextIndex = activeIndex;
+            active = null;
+            activeRequest = null;
+            updateActive();
         }
 
         synchronized void start()
@@ -386,6 +415,13 @@ public class ShardDurability
 
             Invariants.require(scheduled == null);
             Invariants.require(active != null);
+            // nobody waits any more for a request that has timed out or was achieved in another way
+            if (activeRequest != null && activeRequest.isDone())
+            {
+                startNext();
+                return;
+            }
+
             ShardDistributor distributor = node.commandStores().shardDistributor();
             Ranges ranges = distributor.selectFirstSubRanges(shard.range, active, currentSplits);
 
@@ -408,18 +444,17 @@ public class ShardDurability
             if (activeRequest != null) logger.info("Initiating RX requested by {} for {} with TxnId {}. Remaining: {}.", activeRequest.requestedBy, ranges, staleId, active);
             else logger.debug("Initiating RX for durability of {} with TxnId {}.", ranges, staleId);
 
-            scheduled = node.agent().awaitStaleId(node, staleId, activeIndex >= 0)
-                            .flatMap(
-                                syncId -> node.withEpochExact(syncId.epoch(), null,
-                                      () -> syncPointControl.submit(
-                                            () -> CoordinateSyncPoint.exclusive(node, syncId, ranges)
-                                                                     .invoke(logSyncPoint(syncId, ranges))
-                            )))
-                            .begin((success, fail) -> {
-                                scheduled = null;
-                                if (fail != null) retry(ranges, fail);
-                                else success(success, ranges);
-                            });
+            node.agent().awaitStaleId(node, staleId, activeIndex >= 0)
+                        .flatMap(
+                            syncId -> node.withEpochExact(syncId.epoch(), null,
+                                  () -> syncPointControl.submit(
+                                        () -> CoordinateSyncPoint.exclusive(node, syncId, ranges)
+                                                                 .invoke(logSyncPoint(syncId, ranges))
+                        )))
+                        .begin((success, fail) -> {
+                            if (fail != null) retry(ranges, fail);
+                            else success(success, ranges);
+                        });
         }
 
         private BiConsumer<Object, Throwable> logSyncPoint(TxnId syncId, Ranges ranges)
@@ -464,7 +499,15 @@ public class ShardDurability
                     tail = tail.next;
                 tail.next = new Waiting(request, Ranges.of(range));
             }
-            updateActive();
+
+            // don't wait for the next attempt of the cycle, or of a request that is done
+            if (scheduled != null && !request.isDone() && (activeRequest == null || activeRequest.isDone()))
+            {
+                scheduled.cancel();
+                scheduled = null;
+                startNext();
+            }
+            else updateActive();
             return true;
         }
     }
