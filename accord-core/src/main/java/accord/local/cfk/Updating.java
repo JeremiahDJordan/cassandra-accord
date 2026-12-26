@@ -21,7 +21,6 @@ package accord.local.cfk;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Objects;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -992,7 +991,9 @@ class Updating
 
             Timestamp waitingToExecuteAt = null; // when the CFK should notify not waiting
             Timestamp effectiveExecutesAt = null; // the executeAt we should report to WaitingOn for ephemeral reads
+            TxnId readyAt = cfk.readyAt();
 
+            int startIndex = i;
             int j = SortedArrays.binarySearch(byId, 0, byId.length, txnIds.get(i), Timestamp::compareTo, FAST);
             if (j < 0) j = -1 -j;
 
@@ -1009,20 +1010,19 @@ class Updating
                             if (txn.mayExecute())
                             {
                                 if (txn.compareTo(COMMITTED) < 0) waitingToApply = readyToApply = false;
-                                else if (i < waitingToExecuteIndex)
+                                else if (txn.is(APPLIED))
                                 {
-                                    if (txn.compareTo(APPLIED) < 0 && txn.executeAt.compareTo(compareExecuteAt) < 0)
-                                    {
-                                        readyToApply = false;
-                                        waitingToExecuteAt = Timestamp.nonNullOrMax(waitingToExecuteAt, txn.executeAt);
-                                    }
-                                    else if (txn.is(APPLIED))
-                                    {
+                                    // compare the transaction itself, as we may be between it and a dependency that starts after us
+                                    if (txn.compareTo(includeBefore) < 0)
                                         effectiveExecutesAt = Timestamp.nonNullOrMax(effectiveExecutesAt, txn.executeAt);
-                                    }
+                                }
+                                else if (i < waitingToExecuteIndex && txn.compareTo(APPLIED) < 0 && txn.executeAt.compareTo(compareExecuteAt) < 0)
+                                {
+                                    readyToApply = false;
+                                    waitingToExecuteAt = Timestamp.nonNullOrMax(waitingToExecuteAt, txn.executeAt);
                                 }
                             }
-                            else if (waitingTxnId.awaitsOnlyDeps())
+                            else if (waitingTxnId.awaitsOnlyDeps() && (readyAt == null || txn.compareTo(readyAt) >= 0)) // those before readyAt are handled below
                             {
                                 // only really need to track epoch, but track max executeAt to support retryInLatestEpoch
                                 effectiveExecutesAt = Timestamp.nonNullOrMax(effectiveExecutesAt, txn.executeAt);
@@ -1063,7 +1063,6 @@ class Updating
 
             {
                 // propagate future executeAt that have been applied since readyAt (but whose txnId fall behind it)
-                TxnId readyAt = cfk.readyAt();
                 if (readyAt != null && cfk.byId.length > 0 && cfk.byId[0].compareTo(readyAt) < 0)
                 {
                     // TODO (required): are there any other edge cases where we fail to propagate an executeAt we no longer know about due to bootstrap?
@@ -1203,7 +1202,7 @@ class Updating
 
                 if (readyToApply)
                 {
-                    paranoidCheckExecutesAtLeast(newCfk, waitingTxnId, effectiveExecutesAt, waitingToExecuteAt);
+                    paranoidCheckExecutesAtLeast(newCfk, waitingTxnId, txnIds.get(startIndex), txnIds.get(toIndex - 1), effectiveExecutesAt, waitingToExecuteAt);
                     result = new CommandsForKeyUpdateWithPostProcess(newCfk, new NotifyNotWaiting(result.postProcess(), new TxnId[] { safeCommand.txnId() }));
                 }
 
@@ -1236,28 +1235,38 @@ class Updating
         return waitingToExecuteAt;
     }
 
-    private static void paranoidCheckExecutesAtLeast(CommandsForKey cfk, TxnId waitingId, Timestamp effectiveExecutesAt, Timestamp waitingToExecuteAt)
+    private static void paranoidCheckExecutesAtLeast(CommandsForKey cfk, TxnId waitingId, TxnId firstDependency, TxnId lastDependency, Timestamp effectiveExecutesAt, Timestamp waitingToExecuteAt)
     {
         if (!Invariants.isParanoid() || !Invariants.testParanoia(LINEAR, CONSTANT, LOW))
             return;
 
-        Timestamp maxExecutesAt = null;
+        TxnInfo maxExecutesAt = null;
         int maxi = cfk.indexOf(waitingId);
         if (maxi < 0) maxi = -1 - maxi;
         TxnId readyAt = cfk.readyAt();
         for (int i = 0 ; i < maxi ; ++i)
         {
             TxnInfo txn = cfk.byId[i];
-            // before readyAt we only know the outcome of the applied transactions whose execution we manage
-            if (readyAt != null && txn.compareTo(readyAt) < 0 && !(txn.is(APPLIED) && managesExecution(txn) && waitingId.witnesses(txn)))
+            if (readyAt != null && txn.compareTo(readyAt) < 0)
+            {
+                // before readyAt we only know the outcome of the applied transactions whose execution we manage
+                if (!txn.is(APPLIED) || !managesExecution(txn) || !waitingId.witnesses(txn))
+                    continue;
+            }
+            // the replicas that computed our dependencies no longer need those outside of them
+            else if (txn.compareTo(firstDependency) < 0 || txn.compareTo(lastDependency) > 0)
                 continue;
-            maxExecutesAt = Timestamp.nonNullOrMax(maxExecutesAt, txn.executeAt);
+            if (maxExecutesAt == null || txn.executeAt.compareTo(maxExecutesAt.executeAt) > 0)
+                maxExecutesAt = txn;
         }
 
-        if (maxExecutesAt == null || maxExecutesAt.compareTo(waitingId) < 0)
+        if (maxExecutesAt == null || maxExecutesAt.executeAt.compareTo(waitingId) < 0)
             return;
 
+        // may be later, if we have a dependency that starts after us
         effectiveExecutesAt = Timestamp.nonNullOrMax(effectiveExecutesAt, waitingToExecuteAt);
-        Invariants.require(Objects.equals(effectiveExecutesAt, maxExecutesAt));
+        Invariants.require(effectiveExecutesAt != null && effectiveExecutesAt.compareTo(maxExecutesAt.executeAt) >= 0,
+                           "%s on %s executes at least at %s, but %s executes at %s (dependencies from %s to %s, readyAt %s)",
+                           waitingId, cfk.key(), effectiveExecutesAt, maxExecutesAt, maxExecutesAt.executeAt, firstDependency, lastDependency, readyAt);
     }
 }
