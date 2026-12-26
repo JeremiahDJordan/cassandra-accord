@@ -110,6 +110,28 @@ public class DurabilityTrackerTest
         assertQuorums(true, false, responses);
     }
 
+    /**
+     * node 4 can be hard removed, and then two others are a quorum
+     */
+    @Test
+    void nodeOutsideElectorateAnswers()
+    {
+        DurabilityTracker responses = new DurabilityTracker(topologies(topology(1, shard(range, idList(1, 2, 3, 4), idSet(1, 2, 3)))));
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(4)));
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(1)));
+        assertQuorums(false, false, responses);
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(2)));
+        assertQuorums(true, true, responses);
+
+        // with an odd number of replicas, a quorum doesn't get smaller than the original one
+        responses = new DurabilityTracker(topologies(topology(1, shard(range, idList(1, 2, 3, 4, 5), idSet(1, 2, 3)))));
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(4)));
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(5)));
+        assertQuorums(false, false, responses);
+        Assertions.assertEquals(RequestStatus.NoChange, responses.recordSuccess(id(1)));
+        assertQuorums(true, true, responses);
+    }
+
     private static void assertQuorums(boolean minority, boolean quorum, DurabilityTracker responses)
     {
         Assertions.assertEquals(minority, responses.hasMinorityQuorumSuccess());

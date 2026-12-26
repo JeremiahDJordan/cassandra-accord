@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 import accord.api.AsyncExecutor;
 import accord.api.LocalListeners;
@@ -42,12 +43,16 @@ import accord.primitives.Keys;
 import accord.primitives.Ranges;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
+import accord.topology.Shard;
 import accord.topology.Topology;
 import accord.utils.async.AsyncChain;
+import accord.utils.async.AsyncResult;
+import accord.utils.async.AsyncResults;
 import accord.utils.async.Cancellable;
 
 import static accord.Utils.id;
 import static accord.Utils.idList;
+import static accord.Utils.idSet;
 import static accord.Utils.ids;
 import static accord.Utils.ranges;
 import static accord.Utils.shard;
@@ -286,6 +291,78 @@ public class CoordinateTransactionTest
                 else assertEquals(MockStore.RESULT, getUninterruptibly(chain, 10, TimeUnit.SECONDS));
             }
         }
+    }
+
+    /**
+     * Two of the four replicas are enough if the hard removed one had no vote on the fast path, also to decide a transaction
+     * that it can have known
+     */
+    @Test
+    void pendingNodeIsHardRemoved() throws Throwable
+    {
+        for (boolean isPending : new boolean[]{ true, false })
+        {
+            Shard shard = isPending ? shard(range(0, 100), idList(1, 2, 3, 4), idSet(1, 2, 3)) : shard(range(0, 100), idList(1, 2, 3, 4));
+            Topology topology = topology(1, shard).withHardRemoved(idList(4));
+            try (MockCluster cluster = MockCluster.builder().nodes(4).topology(topology).build())
+            {
+                cluster.networkFilter.isolate(ids(3, 4));
+                Node node = cluster.get(1);
+                Keys keys = keys(10);
+                AsyncChain<Result> chain = CoordinateTransaction.coordinate(node, node.nextTxnIdWithDefaultFlags(keys, Write, Key), writeTxn(keys));
+                TxnId unknown = node.nextTxnIdWithDefaultFlags(keys, Write, Key);
+                AsyncResult.Settable<Outcome> recovered = AsyncResults.settable();
+                Recover.recover(node, unknown, writeTxn(keys), node.computeRoute(unknown, keys), false, recovered.settingCallback());
+                if (isPending)
+                {
+                    assertEquals(MockStore.RESULT, getUninterruptibly(chain, 10, TimeUnit.SECONDS));
+                    getUninterruptibly(recovered, 10, TimeUnit.SECONDS);
+                }
+                else
+                {
+                    assertFailsToCoordinate(() -> getUninterruptibly(chain, 10, TimeUnit.SECONDS));
+                    assertFailsToCoordinate(() -> getUninterruptibly(recovered, 10, TimeUnit.SECONDS));
+                }
+            }
+        }
+    }
+
+    /**
+     * The hard removed node still answers, but doesn't count
+     */
+    @Test
+    void hardRemovedNodeIsNotContacted() throws Throwable
+    {
+        Topology topology = topology(1, shard(range(0, 100), idList(1, 2, 3))).withHardRemoved(idList(3));
+        try (MockCluster cluster = MockCluster.builder().nodes(3).topology(topology).build())
+        {
+            cluster.networkFilter.isolate(id(2));
+            Node node = cluster.get(1);
+            Keys keys = keys(10);
+            AsyncChain<Result> chain = CoordinateTransaction.coordinate(node, node.nextTxnIdWithDefaultFlags(keys, Write, Key), writeTxn(keys));
+            assertFailsToCoordinate(() -> getUninterruptibly(chain, 10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * The hard removed node has the mark in its topology, so it needs both others
+     */
+    @Test
+    void hardRemovedNodeFetchesDurableBefore() throws Throwable
+    {
+        Topology topology = topology(1, shard(range(0, 100), idList(1, 2, 3))).withHardRemoved(idList(1));
+        try (MockCluster cluster = MockCluster.builder().nodes(3).topology(topology).build())
+        {
+            assertNotNull(getUninterruptibly(FetchDurableBefore.catchup(cluster.get(1)), 10, TimeUnit.SECONDS));
+            cluster.networkFilter.isolate(id(2));
+            assertFailsToCoordinate(() -> getUninterruptibly(FetchDurableBefore.catchup(cluster.get(1)), 10, TimeUnit.SECONDS));
+        }
+    }
+
+    private static void assertFailsToCoordinate(Executable executable)
+    {
+        Throwable failure = assertThrows(ExecutionException.class, executable).getCause();
+        assertTrue(failure instanceof CoordinationFailed, () -> "Unexpected failure " + failure);
     }
 
     @Test

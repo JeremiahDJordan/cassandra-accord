@@ -18,6 +18,7 @@
 
 package accord.coordinate;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
@@ -99,6 +100,9 @@ public class CoordinateTransaction extends CoordinatePreAccept<Result>
         {
             FullRoute<?> route = node.computeRoute(txnId, txn.keys());
             Topologies topologies = node.topology().active().select(route, txnId, txnId, LIVE, ProtocolModifiers.QuorumEpochIntersections.preaccept.include);
+            // the other replicas decide without us, and we don't use contact() for our own vote
+            if (topologies.current().hardRemovedIds().contains(node.id()))
+                throw Exhausted.exhausted(node.agent(), txnId, null, null, Collections.singletonList(node.id()));
             coordinate = new CoordinateTransaction(node, node.someExclusiveExecutor(), topologies, route, txnId, txn, callback);
         }
         catch (Throwable t)
