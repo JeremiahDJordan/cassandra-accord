@@ -219,6 +219,9 @@ public class ProtocolModifiers
         private static CoordinatorBacklogExecution coordinatorBacklogExecution = CoordinatorBacklogExecution.ON_RECOVERY;
         public static synchronized void setCoordinatorBacklogExecution(CoordinatorBacklogExecution newCoordinatorExecuteBacklog) { pre(); coordinatorBacklogExecution = newCoordinatorExecuteBacklog; }
 
+        private static Predicate<? super Txn> permitBacklogExecution = ignore -> true;
+        public static synchronized void setPermitBacklogExecution(Predicate<? super Txn> newPredicate) { pre(); permitBacklogExecution = newPredicate; }
+
         private static ReplicaExecution replicaExecution = ReplicaExecution.NONE;
         public static synchronized void setReplicaExecution(ReplicaExecution newReplicaExecution) { pre(); replicaExecution = newReplicaExecution; }
 
@@ -360,6 +363,10 @@ public class ProtocolModifiers
             case ON_RECOVERY: return !ballot.equals(Ballot.ZERO);
         }
     }
+
+    private static final Predicate<? super Txn> permitBacklogExecution = Configure.permitBacklogExecution;
+    // false for a transaction that only its coordinator or a recovery may execute
+    public static boolean permitBacklogExecution(Txn txn) { return permitBacklogExecution.test(txn); }
 
     private static final boolean permitCoordinatorLocalExecution = Configure.permitCoordinatorLocalExecution;
     public static boolean permitCoordinatorLocalExecution() { return permitCoordinatorLocalExecution; }
