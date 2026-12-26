@@ -29,6 +29,8 @@ import accord.coordinate.FetchData;
 import accord.coordinate.FetchRoute;
 import accord.coordinate.Infer;
 import accord.local.Command;
+import accord.local.Commands;
+import accord.local.RedundantBefore;
 import accord.local.CommandStores.IncludingSpecificStoreSelector;
 import accord.local.CommandStores.RangesForEpoch;
 import accord.local.Node;
@@ -73,6 +75,9 @@ import static accord.impl.progresslog.TxnStateKind.Waiting;
 import static accord.impl.progresslog.WaitingState.CallbackKind.AwaitHome;
 import static accord.impl.progresslog.WaitingState.CallbackKind.AwaitSlice;
 import static accord.impl.progresslog.WaitingState.CallbackKind.Fetch;
+import static accord.local.Cleanup.VESTIGIAL;
+import static accord.local.RedundantStatus.Property.LOCALLY_SYNCED;
+import static accord.local.RedundantStatus.Property.WAS_OWNED;
 import static accord.local.SafeCommand.maxParticipants;
 import static accord.primitives.Known.KnownExecuteAt.ExecuteAtErased;
 import static accord.topology.SelectShards.ALL;
@@ -482,6 +487,15 @@ abstract class WaitingState extends HomeState
         }
 
         TxnId txnId = safeCommand.txnId();
+        if (!command.hasBeen(Status.PreCommitted) && isNoLongerNeeded(safeStore, txnId, command))
+        {
+            // our peers may not be able to tell us the outcome any more
+            if (tracing != null)
+                tracing.trace(owner.commandStore, "Undecided, but no longer owned and synced since; marking vestigial");
+            Commands.purge(safeStore, safeCommand, VESTIGIAL, true);
+            return;
+        }
+
         // first make sure we have enough information to obtain the command locally
         Timestamp executeAt = command.executeAtIfKnown();
         Participants<?> maxContactable = Invariants.nonNull(command.maxParticipants());
@@ -581,6 +595,18 @@ abstract class WaitingState extends HomeState
             tracing.trace(owner.commandStore, "Blocked until %s. Waiting for %s to satisfy %s; round %d of %d.", blockedUntil, awaitRoute, querying, roundIndex, (awaitRoute.size() + (roundSize - 1))/roundSize);
         setAwaitStarted();
         awaitSlice(owner, querying, txnId, executeAt, awaitRoute, (roundIndex << 1) | 1, tracing);
+    }
+
+    /**
+     * Whether we only took part as the owner of an earlier epoch, and have applied a later sync point since. That one has
+     * waited for everything we were an owner for, and for this transaction if it could still be decided to execute.
+     */
+    private static boolean isNoLongerNeeded(SafeCommandStore safeStore, TxnId txnId, Command command)
+    {
+        Participants<?> participants = command.participants().hasTouched();
+        RedundantBefore redundantBefore = safeStore.redundantBefore();
+        return redundantBefore.status(txnId, null, participants).all(WAS_OWNED)
+               && redundantBefore.min(participants, bounds -> bounds.maxBound(LOCALLY_SYNCED)).compareTo(txnId) > 0;
     }
 
     // note that ready and notReady may include keys not requested by this progressLog
