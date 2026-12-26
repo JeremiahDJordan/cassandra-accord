@@ -48,6 +48,7 @@ import accord.utils.async.CancellableAsyncResult;
 import static accord.coordinate.ExecuteFlag.HAS_UNIQUE_HLC;
 import static accord.coordinate.ExecuteFlag.READY_TO_EXECUTE;
 import static accord.local.CommandSummaries.SummaryStatus.APPLIED;
+import static accord.local.CommandSummaries.SummaryStatus.NOT_DIRECTLY_WITNESSED;
 import static accord.local.DepsCalculator.Initialised.DONE;
 import static accord.local.DepsCalculator.Initialised.INCOMPLETE;
 import static accord.local.DepsCalculator.Initialised.REJECTED;
@@ -240,6 +241,7 @@ public abstract class DepsCalculator extends Deps.Builder implements CommandSumm
     private RangeDeps redundant;
     private long sumUnappliedAge, maxUnappliedAge;
     private int unappliedCount;
+    private boolean hasUnapplied;
     private long maxAppliedHlc;
     private MinDependencyCalculator minDepCalc;
 
@@ -267,11 +269,17 @@ public abstract class DepsCalculator extends Deps.Builder implements CommandSumm
 
         if (status.compareTo(APPLIED) < 0)
         {
-            unappliedCount += 1;
-            long age = Math.max(0, executeAt.hlc() - depId.hlc());
-            sumUnappliedAge += age;
-            if (age > maxUnappliedAge)
-                maxUnappliedAge = age;
+            hasUnapplied = true;
+            // We only know NOT_DIRECTLY_WITNESSED ones from the dependencies of others. We never apply those from before our bootstrap,
+            // and count the rest once we witness them.
+            if (status != NOT_DIRECTLY_WITNESSED)
+            {
+                unappliedCount += 1;
+                long age = Math.max(0, executeAt.hlc() - depId.hlc());
+                sumUnappliedAge += age;
+                if (age > maxUnappliedAge)
+                    maxUnappliedAge = age;
+            }
         }
     }
 
@@ -285,7 +293,7 @@ public abstract class DepsCalculator extends Deps.Builder implements CommandSumm
     public final ExecuteFlags executeFlags()
     {
         ExecuteFlags flags = ExecuteFlags.none();
-        if (unappliedCount == 0)
+        if (!hasUnapplied)
         {
             flags = flags.with(READY_TO_EXECUTE);
             // we don't know whether hlc is unique unless dependencies have applied
