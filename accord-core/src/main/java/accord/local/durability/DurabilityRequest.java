@@ -135,56 +135,52 @@ public class DurabilityRequest
         return achieved;
     }
 
-    synchronized boolean isDone(AbstractRanges ranges)
-    {
-        if (isDone())
-            return true;
-        return achieved.containsAll(ranges);
-    }
-
     void timeout()
     {
         if (result.tryFailure(new TimeoutException()))
             logger.info("Durability request timeout {}", this);
     }
 
-    void report(DurableBefore durableBefore)
+    boolean canUseDurableBefore()
     {
-        boolean canUseDurableBefore = kind != Txn.Kind.VisibilitySyncPoint
-                                      && !min.equals(TxnId.NONE)
-                                      && require.including == null // can't construct participants from DurableBefore
-                                      && require.readable == UnknownReadable // can't construct readability from DurableBefore
-                                      && require.local == NoLocal;
+        return kind != Txn.Kind.VisibilitySyncPoint
+               && !min.equals(TxnId.NONE)
+               && require.including == null // can't construct participants from DurableBefore
+               && require.readable == UnknownReadable // can't construct readability from DurableBefore
+               && require.local == NoLocal;
+    }
 
-        if (canUseDurableBefore)
+    /**
+     * Returns true if this completes the request, for which the caller must then invoke {@link #reportSuccess()}
+     */
+    boolean report(DurableBefore durableBefore)
+    {
+        if (isDone() || !canUseDurableBefore())
+            return false;
+
+        boolean useUniversal;
+        switch (require.remote)
         {
-            boolean useUniversal;
-            switch (require.remote)
-            {
-                default: throw new UnhandledEnum(require.remote);
-                case All:
-                case QuorumAndWaitedForAll:
-                case MinorityQuorumAndWaitedForAll:
-                    useUniversal = true;
-                    break;
-                case Quorum:
-                case MinorityQuorum:
-                case NoRemote:
-                    useUniversal = false;
-            }
-
-            durableBefore.foldl(ranges, (e, b, min, universal) -> {
-                TxnId bound = universal ? e.universal : e.quorum;
-                if (min.compareTo(bound) <= 0)
-                {
-                    DurabilityLevel level = new DurabilityLevel(NoLocal, universal ? SyncRemote.All : SyncRemote.Quorum, UnknownReadable, null);
-                    DurabilityResult result = new DurabilityResult(bound, Ranges.of(e.toPlainRange()), level, SortedArrayList.empty(), null, null);
-                    if (report(result, 0))
-                        reportSuccess();
-                }
-                return null;
-            }, null, min, useUniversal);
+            default: throw new UnhandledEnum(require.remote);
+            case All:
+            case QuorumAndWaitedForAll:
+            case MinorityQuorumAndWaitedForAll:
+                useUniversal = true;
+                break;
+            case Quorum:
+            case MinorityQuorum:
+            case NoRemote:
+                useUniversal = false;
         }
+
+        return durableBefore.foldl(ranges.without(achieved()), (e, completes, min, universal) -> {
+            TxnId bound = universal ? e.universal : e.quorum;
+            if (min.compareTo(bound) > 0)
+                return completes;
+
+            DurabilityLevel level = new DurabilityLevel(NoLocal, universal ? SyncRemote.All : SyncRemote.Quorum, UnknownReadable, null);
+            return report(new DurabilityResult(bound, Ranges.of(e.toPlainRange()), level, SortedArrayList.empty(), null, null), 0) || completes;
+        }, false, min, useUniversal);
     }
 
     void reportSuccess()
@@ -238,7 +234,7 @@ public class DurabilityRequest
 
         this.achieved = newAchieved;
         this.success = this.success.merge(DurabilityResults.of(newAchieved, syncId, durability.readable));
-        if (e != null) logger.info("{}: Successfully achieved durability for {} requested by {}. Remaining: {}.", syncId, ranges, this, ranges.without(this.achieved));
+        if (e != null && finishedAt > 0) logger.info("{}: Successfully achieved durability for {} requested by {}. Remaining: {}.", syncId, ranges, this, ranges.without(this.achieved));
         else if (logger.isDebugEnabled()) logger.debug("{}: partially satisfies {}. Remaining: {}.", syncId, this, ranges.without(this.achieved));
         return this.achieved.containsAll(ranges);
     }
