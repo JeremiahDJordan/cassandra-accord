@@ -25,6 +25,7 @@ import org.slf4j.LoggerFactory;
 
 import accord.api.RoutingKey;
 import accord.api.VisibleForImplementation;
+import accord.impl.LocalDelivery;
 import accord.local.CommandSummaries;
 import accord.local.MapReduceConsumeCommandStores;
 import accord.local.Node;
@@ -33,6 +34,8 @@ import accord.api.ExclusiveAsyncExecutor;
 import accord.local.durability.DurabilityService.SyncLocal;
 import accord.local.durability.DurabilityService.SyncRemote;
 import accord.messages.Await;
+import accord.messages.Await.AwaitOk;
+import accord.messages.Callback;
 import accord.primitives.RoutingKeys;
 import accord.primitives.Status;
 import accord.primitives.Timestamp;
@@ -183,16 +186,22 @@ public class KeyBarriers
             @Override
             protected @Nullable Cancellable start(BiConsumer<? super Void, Throwable> callback)
             {
-                Await await = new Await(txnId, RoutingKeys.of(key), IsApplied, txnId.epoch(), txnId.epoch(), -1, true)
+                // delivered like a message, so that it expires if the transaction isn't applied in time
+                return new LocalDelivery<AwaitOk>(node, new Callback<>()
                 {
                     @Override
-                    protected void reply(AwaitOk reply, Throwable failure)
+                    public void onSuccess(Node.Id from, AwaitOk reply)
                     {
-                        callback.accept(null, failure);
+                        if (reply == AwaitOk.Unavailable) onFailure(from, null);
+                        else callback.accept(null, null);
                     }
-                };
-                await.process(node, null, null);
-                return null;
+
+                    @Override
+                    public void onFailure(Node.Id from, @Nullable Throwable failure)
+                    {
+                        callback.accept(null, FailureAccumulator.fail(node.agent(), failure, txnId, key));
+                    }
+                }).deliver(new Await(txnId, RoutingKeys.of(key), IsApplied, txnId.epoch(), txnId.epoch(), -1, true));
             }
         };
     }

@@ -292,7 +292,12 @@ public class Await extends AbstractRequest<Participants<?>, Void> implements Req
         }
 
         if (notifyProgressLog)
-            safeStore.progressLog().waiting(until.toBlockedUntil(), safeStore, safeCommand, null, null, participants);
+        {
+            // once the command has what the progress log can fetch, only its local execution remains to be waited for
+            BlockedUntil blockedUntil = until.toBlockedUntil();
+            if (safeCommand.current().saveStatus().compareTo(blockedUntil.unblockedFrom) < 0)
+                safeStore.progressLog().waiting(blockedUntil, safeStore, safeCommand, null, null, participants);
+        }
         return null;
     }
 
@@ -322,8 +327,7 @@ public class Await extends AbstractRequest<Participants<?>, Void> implements Req
             int waitingOn = synchronouslyWaitingOnUpdater.decrementAndGet(this);
             if (waitingOn >= 0)
             {
-                // replyContext may be null for purely local awaits (e.g. KeyBarriers.awaitLocal)
-                long expiresAtMicros = replyContext == null ? 0 : replyContext.expiresAt(MICROSECONDS);
+                long expiresAtMicros = replyContext.expiresAt(MICROSECONDS);
                 if (expiresAtMicros > 0)
                     setupTimeout(node.timeouts().registerAt(this, expiresAtMicros, MICROSECONDS)); // ensures no dangling timeout if already complete
             }
