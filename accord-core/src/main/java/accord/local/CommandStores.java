@@ -64,11 +64,13 @@ import accord.utils.IndexedQuadConsumer;
 import accord.utils.IndexedRangeQuadConsumer;
 import accord.utils.Invariants;
 import accord.utils.RandomSource;
+import accord.utils.Reduce;
 import accord.utils.SearchableRangeList;
 import accord.utils.LargeBitSet;
 import accord.utils.UnhandledEnum;
 import accord.utils.async.AsyncChain;
 import accord.utils.async.AsyncChains;
+import accord.utils.async.AsyncResult;
 import accord.utils.async.AsyncResults;
 import accord.utils.async.Cancellable;
 import accord.utils.async.NestedAsyncResult;
@@ -546,6 +548,11 @@ public abstract class CommandStores implements AsyncExecutorFactory
             newRanges[newLength - 1] = latestRanges;
             Invariants.require(newEpochs[newLength - 1] == 0 || newEpochs[newLength - 1] == epoch, "Attempted to override historic epoch %d with %d", newEpochs[newLength - 1], epoch);
             return new RangesForEpoch(newEpochs, newRanges);
+        }
+
+        public RangesForEpoch prefix(int size)
+        {
+            return new RangesForEpoch(Arrays.copyOf(epochs, size), Arrays.copyOf(ranges, size));
         }
 
         public @Nonnull Ranges coordinates(TxnId txnId)
@@ -1205,6 +1212,28 @@ public abstract class CommandStores implements AsyncExecutorFactory
 
         nextId = maxId + 1;
         loadSnapshot(new Snapshot(shards, update.global.forNode(supplier.node.id()).trim(), update.global, update.previouslyOwned));
+    }
+
+    /**
+     * A topology is saved before the command stores have saved which ranges they lose with it, so a node that is killed or
+     * stopped between the two has to do the latter again. To be called once the journal can be written to, and before it is
+     * replayed. A store that has not saved any ranges must have been given those of its first epoch, see {@link RangesForEpoch#prefix}.
+     */
+    public synchronized AsyncResult<Void> repeatLostUnbootstraps()
+    {
+        List<AsyncResult<Void>> results = new ArrayList<>();
+        for (ShardHolder shard : current.shards)
+        {
+            RangesForEpoch ranges = shard.ranges();
+            for (int i = shard.store.unsafeGetRangesForEpoch().size(); i < ranges.size(); ++i)
+            {
+                long epoch = ranges.epochAtIndex(i);
+                Ranges removed = ranges.rangesAtIndex(i - 1).without(ranges.rangesAtIndex(i));
+                logger.warn("{} did not record that it lost {} in epoch {}, doing so now", shard.store, removed, (Long)epoch);
+                results.add(shard.store.unbootstrap(epoch, ranges.prefix(i + 1), removed).get().active);
+            }
+        }
+        return results.isEmpty() ? AsyncResults.success(null) : AsyncResults.reduce(results, Reduce.toNull());
     }
 
     public synchronized void resetTopology(Journal.TopologyUpdate update)

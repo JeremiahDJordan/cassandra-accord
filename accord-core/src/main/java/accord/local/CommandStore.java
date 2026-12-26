@@ -264,7 +264,8 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
 
     protected void loadRangesForEpoch(RangesForEpoch newRangesForEpoch)
     {
-        Invariants.require(this.rangesForEpoch == null || rangesForEpoch.isPrefixOf(newRangesForEpoch));
+        // the saved topology can already be without ranges that this store has not recorded as lost, see CommandStores.repeatLostUnbootstraps
+        Invariants.require(this.rangesForEpoch == null || rangesForEpoch.isPrefixOf(newRangesForEpoch) || newRangesForEpoch.isPrefixOf(rangesForEpoch));
         this.rangesForEpoch = nonNull(newRangesForEpoch);
         if (redundantBefore.isEmpty() && newRangesForEpoch.size() > 0)
         {
