@@ -243,6 +243,7 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
     protected final IntHashSet inflight; // TODO (expected): SortedArraySet (or create an equivalent hash variant)
     protected final List<Id> candidates; // TODO (easy, efficiency): use Agrona's IntArrayList
     private IntHashSet slow;
+    private IntHashSet unreadable; // candidates that we only ask once no other replica can answer
     protected int waitingOnData;
     protected boolean waitingOnSelf;
 
@@ -275,7 +276,20 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
         if (tracing != null)
             tracing.trace(null, "candidates %s", candidates);
         this.candidates.addAll(candidates);
+        for (Id id : candidates)
+        {
+            if (!topologies.status(id).isUnreadable())
+                continue;
+            if (unreadable == null)
+                unreadable = new IntHashSet(candidates.size());
+            unreadable.add(id.id);
+        }
         return true;
+    }
+
+    private boolean isUnreadable(Id id)
+    {
+        return unreadable != null && unreadable.contains(id.id);
     }
 
     @VisibleForTesting
@@ -358,7 +372,7 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
 
     protected final boolean tryIfUniversal(Id id)
     {
-        if (candidates.isEmpty())
+        if (candidates.isEmpty() || isUnreadable(id))
             return false;
 
         for (int i = 0 ; i < topologies.size() ; ++i)
@@ -424,31 +438,22 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
         // TODO (desired, consider): maybe for each additional candidate do one linear compare run to find better secondary match
         //       OR at least discount candidates that do not contribute additional knowledge beyond those additional
         //       candidates already contacted, since implementations are likely to sort primarily by health
-        candidates.sort((a, b) -> topologies().compare(a, b, toRead));
-        int i = candidates.size() - 1;
-        while (i >= 0)
+        candidates.sort((a, b) -> isUnreadable(a) == isUnreadable(b) ? topologies().compare(a, b, toRead) : isUnreadable(a) ? -1 : 1);
+        for (int i = candidates.size() - 1; i >= 0 && !toRead.isEmpty(); --i)
         {
             Id candidate = candidates.get(i);
+            int remaining = toRead.cardinality();
             topologies().forEach((topology, ti) -> {
                 int offset = topologyOffset(ti);
                 topology.forEachOn(candidate, (s, si) -> toRead.clear(offset + si));
             });
 
-            if (toRead.isEmpty())
-                break;
+            if (toRead.cardinality() == remaining)
+                continue;
 
-            --i;
-        }
-
-        if (!toRead.isEmpty())
-            return RequestStatus.NoChange;
-
-        for (int j = candidates.size() - 1; j >= i; --j)
-        {
-            Id candidate = candidates.get(j);
+            candidates.remove(i);
             recordInFlightRead(candidate);
             contact.accept(with, candidate);
-            candidates.remove(j);
         }
         return RequestStatus.NoChange;
     }
