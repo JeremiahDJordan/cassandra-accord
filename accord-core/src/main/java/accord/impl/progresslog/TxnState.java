@@ -31,6 +31,7 @@ import accord.utils.UnhandledEnum;
 
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class TxnState extends WaitingState implements ExecutionContext
 {
@@ -70,7 +71,8 @@ public class TxnState extends WaitingState implements ExecutionContext
                 Invariants.require(newDelay >= 0);
                 break;
             case Queued:
-                if (owner.isCatchingUp())
+                int attempts = updated == TxnStateKind.Home ? homeRunCounter() : waitingRunCounter();
+                if (owner.isCatchingUp() && attempts == 0)
                 {
                     newDelay = 1;
                 }
@@ -80,11 +82,13 @@ public class TxnState extends WaitingState implements ExecutionContext
                     {
                         default: throw new UnhandledEnum(updated);
                         case Waiting:
-                            newDelay = owner.commandStore.agent().slowReplicaDelay(owner.node, safeStore, txnId, 1 + waitingRunCounter(), blockedUntil, MICROSECONDS);
+                            newDelay = owner.commandStore.agent().slowReplicaDelay(owner.node, safeStore, txnId, 1 + attempts, blockedUntil, MICROSECONDS);
                             break;
                         case Home:
-                            newDelay = owner.commandStore.agent().slowCoordinatorDelay(owner.node, safeStore, txnId, MICROSECONDS, 1 + homeRunCounter());
+                            newDelay = owner.commandStore.agent().slowCoordinatorDelay(owner.node, safeStore, txnId, MICROSECONDS, 1 + attempts);
                     }
+                    if (owner.isCatchingUp())
+                        newDelay = Math.min(newDelay, SECONDS.toMicros(attempts));
                 }
                 Invariants.require(newDelay > 0);
                 break;
