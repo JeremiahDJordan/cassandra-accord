@@ -22,9 +22,11 @@ import accord.impl.mock.MockCluster;
 import accord.impl.mock.MockTopologyService;
 import accord.local.Command;
 import accord.local.Node;
+import accord.local.SafeCommand;
 import accord.local.StoreParticipants;
 import accord.messages.Message;
 import accord.messages.PreAccept;
+import accord.messages.Request;
 import accord.primitives.*;
 import accord.topology.Topology;
 import accord.utils.async.AsyncChain;
@@ -272,6 +274,45 @@ public class TopologyChangeTest
                     // expected
                 }
             });
+        }
+    }
+
+    /**
+     * A replica that was asked to pre-accept a sync point as the owner of an earlier epoch must learn that it was invalidated
+     */
+    @Test
+    void earlierOwnerLearnsOfInvalidation() throws Throwable
+    {
+        Range range = range(100, 200);
+        Ranges ranges = Ranges.single(range);
+        Topology topology1 = topology(1, shard(range, idList(1, 2, 3), idSet(1, 2, 3)));
+        Topology topology2 = topology(2, shard(range, idList(1, 3, 4), idSet(1, 3, 4)));
+        try (MockCluster cluster = MockCluster.builder()
+                .nodes(4)
+                .topology(topology1)
+                .build())
+        {
+            // no sync point is decided, so that epoch 1 stays open
+            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), Predicates.alwaysTrue(), message -> !(message instanceof PreAccept) && message instanceof Request);
+            cluster.nodes(1, 2, 3, 4).forEach(node -> node.topology().reportTopology(topology2));
+
+            Node node1 = cluster.get(1);
+            TxnId txnId = new TxnId(2, node1.now(), 0, ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            TxnId laterTxnId = new TxnId(2, txnId.hlc() + 1000, 0, ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            Assertions.assertThrows(ExecutionException.class, () -> getUninterruptibly(CoordinateSyncPoint.exclusive(node1, laterTxnId, ranges)));
+
+            cluster.networkFilter.clear();
+            ExecutionException failure = Assertions.assertThrows(ExecutionException.class, () -> getUninterruptibly(CoordinateSyncPoint.exclusive(node1, txnId, ranges)));
+            Assertions.assertEquals(Invalidated.class, failure.getCause().getClass());
+
+            for (Node node : cluster)
+            {
+                spinUntilSuccess(() -> getUninterruptibly(node.commandStores().forEach("Test", txnId, ranges, 1, 2, safeStore -> {
+                    SafeCommand safeCommand = safeStore.ifInitialised(txnId);
+                    Assertions.assertNotNull(safeCommand);
+                    Assertions.assertEquals(SaveStatus.Invalidated, safeCommand.current().saveStatus());
+                })));
+            }
         }
     }
 }
