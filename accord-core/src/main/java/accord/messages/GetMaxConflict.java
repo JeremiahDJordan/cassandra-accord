@@ -64,6 +64,13 @@ public class GetMaxConflict extends RouteRequest.WithUnsynced<GetMaxConflict.Get
     }
 
     @Override
+    protected boolean permitsOverlaps()
+    {
+        // each store knows the conflicts of the epochs in which it owned the ranges, and we want the maximum of all of them
+        return true;
+    }
+
+    @Override
     protected void acceptInternal(GetMaxConflictOk reply, Throwable failure)
     {
         acceptReply(reply, failure);
@@ -79,7 +86,7 @@ public class GetMaxConflict extends RouteRequest.WithUnsynced<GetMaxConflict.Get
     @Override
     public GetMaxConflictOk reduce(GetMaxConflictOk reply1, GetMaxConflictOk reply2)
     {
-        return new GetMaxConflictOk(Timestamp.max(reply1.maxConflict, reply2.maxConflict), Math.max(reply1.latestEpoch, reply2.latestEpoch));
+        return new GetMaxConflictOk(Timestamp.mergeMax(reply1.maxConflict, reply2.maxConflict), Math.max(reply1.latestEpoch, reply2.latestEpoch));
     }
 
     @Override

@@ -106,7 +106,8 @@ public class CoordinateMaxConflict extends AbstractCoordinatePreAccept<Timestamp
     @Override
     void onSuccessInternal(Node.Id from, int fromIndex, GetMaxConflictOk reply)
     {
-        maxConflict = Timestamp.max(reply.maxConflict, maxConflict);
+        // this can be larger than each of them, as callers use the epoch and the hlc as lower bounds
+        maxConflict = Timestamp.mergeMax(reply.maxConflict, maxConflict);
         executionEpoch = Math.max(executionEpoch, reply.latestEpoch);
 
         if (tracker.recordSuccess(from) == Success)
