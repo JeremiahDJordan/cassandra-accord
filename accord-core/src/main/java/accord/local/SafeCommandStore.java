@@ -127,6 +127,9 @@ public abstract class SafeCommandStore implements RangesForEpochSupplier, Redund
             return Refuse.MinMax.NONE_NONE;
 
         Unseekables<?> notRetired = redundantBefore().removeLocallyRetired(participants);
+        if (notRetired.isEmpty())
+            return Refuse.MinMax.NONE_NONE;
+
         return refuses.foldlWithDefault(notRetired, (r, a) -> a == null ? r.asMinMax() : a.merge(r.asMinMax()), Refuse.NONE, null);
     }
 
