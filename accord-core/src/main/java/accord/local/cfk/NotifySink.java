@@ -33,6 +33,7 @@ import accord.primitives.RoutingKeys;
 import accord.primitives.TxnId;
 import accord.utils.Invariants;
 
+import static accord.local.ExecutionContext.unstoppable;
 import static accord.primitives.Status.Truncated;
 
 public interface NotifySink
@@ -56,7 +57,7 @@ public interface NotifySink
             }
             else
             {
-                safeStore.commandStore().execute(ExecutionContext.unsequenced(txnId, "Notify"), safeStore0 -> {
+                safeStore.commandStore().execute(unstoppable(ExecutionContext.unsequenced(txnId, "Notify")), safeStore0 -> {
                     notWaiting(safeStore0, safeStore0.unsafeGetNoLogFault(txnId), key, uniqueHlc);
                 }, safeStore.agent());
             }
@@ -78,7 +79,7 @@ public interface NotifySink
                 try { doNotifyWaitingOn(safeStore, txnId, key, waitingOnStatus, blockedUntil, notifyCfk); }
                 finally { safeStore.unrecurse(); }
             }
-            else safeStore.commandStore().execute(context, safeStore0 -> {
+            else safeStore.commandStore().execute(unstoppable(context), safeStore0 -> {
                 doNotifyWaitingOn(safeStore0, txnId, key, waitingOnStatus, blockedUntil, notifyCfk);
             }, safeStore.agent());
         }
@@ -135,7 +136,7 @@ public interface NotifySink
                 RoutingKeys keys = RoutingKeys.of(key);
                 //noinspection ConstantConditions,SillyAssignment
                 safeStore = safeStore; // prevent use in lambda
-                safeStore.commandStore().execute(ExecutionContext.unsequencedWrite(txnId, keys, "Notify"), safeStore0 -> {
+                safeStore.commandStore().execute(unstoppable(ExecutionContext.unsequencedWrite(txnId, keys, "Notify")), safeStore0 -> {
                     doNotifyAlreadyReady(safeStore0, txnId, key);
                 }, safeStore.agent());
             }
