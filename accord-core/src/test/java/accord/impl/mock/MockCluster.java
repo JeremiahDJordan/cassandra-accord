@@ -38,6 +38,7 @@ import accord.api.Agent;
 import accord.api.AsyncExecutor;
 import accord.api.Journal;
 import accord.api.MessageSink;
+import accord.api.TopologySorter;
 import accord.coordinate.CoordinationAdapter;
 import accord.impl.DefaultTimeouts;
 import accord.impl.InMemoryCommandStores;
@@ -89,6 +90,7 @@ public class MockCluster implements Network, AutoCloseable, Iterable<Node>
     private long nextMessageId = 0;
     Map<Long, Callback> callbacks = new ConcurrentHashMap<>();
     private final LongFunction<Topology> fetchTopology;
+    private final TopologySorter.Supplier topologySorter;
 
     private MockCluster(Builder builder)
     {
@@ -97,6 +99,7 @@ public class MockCluster implements Network, AutoCloseable, Iterable<Node>
         this.time = builder.time;
         this.messageSinkFactory = builder.messageSinkFactory;
         this.fetchTopology = builder.fetchTopology;
+        this.topologySorter = builder.topologySorter;
 
         init(builder.topology);
     }
@@ -144,7 +147,7 @@ public class MockCluster implements Network, AutoCloseable, Iterable<Node>
                              agent,
                              random.fork(),
                              scheduler,
-                             SizeOfIntersectionSorter.SUPPLIER,
+                             topologySorter,
                              DefaultRemoteListeners::new,
                              time -> new DefaultTimeouts(time, Runnable::run),
                              DefaultProgressLogs::new,
@@ -308,6 +311,7 @@ public class MockCluster implements Network, AutoCloseable, Iterable<Node>
         private TimeService time = TimeService.ofNonMonotonic(System::currentTimeMillis, TimeUnit.MILLISECONDS);
         private BiFunction<Id, Network, MessageSink> messageSinkFactory = SimpleMessageSink::new;
         private LongFunction<Topology> fetchTopology = ignore -> null;
+        private TopologySorter.Supplier topologySorter = SizeOfIntersectionSorter.SUPPLIER;
 
         public Builder seed(long seed)
         {
@@ -354,6 +358,12 @@ public class MockCluster implements Network, AutoCloseable, Iterable<Node>
         public Builder setFetchTopology(LongFunction<Topology> fetchTopology)
         {
             this.fetchTopology = fetchTopology;
+            return this;
+        }
+
+        public Builder topologySorter(TopologySorter.Supplier topologySorter)
+        {
+            this.topologySorter = topologySorter;
             return this;
         }
 
