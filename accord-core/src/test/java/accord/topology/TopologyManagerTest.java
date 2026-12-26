@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import javax.annotation.Nullable;
@@ -39,6 +40,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import accord.api.MessageSink;
+import accord.api.TopologyListener;
 import accord.burn.TopologyUpdates;
 import accord.impl.AbstractAsyncExecutor;
 import accord.impl.DefaultTimeouts;
@@ -57,6 +59,8 @@ import accord.utils.Gens;
 import accord.utils.RandomSource;
 
 import accord.utils.SortedArrays.SortedArrayList;
+import accord.utils.async.AsyncResult;
+import accord.utils.async.AsyncResults;
 import org.agrona.collections.Long2ObjectHashMap;
 
 import static accord.Utils.createNode;
@@ -70,6 +74,7 @@ import static accord.impl.IntKey.keys;
 import static accord.impl.IntKey.range;
 import static accord.impl.SizeOfIntersectionSorter.SUPPLIER;
 import static accord.messages.RouteRequest.computeWaitForEpoch;
+import static accord.topology.EpochReady.DONE;
 import static accord.topology.SelectShards.ALL;
 import static accord.utils.ExtendedAssertions.assertThat;
 import static accord.utils.Property.qt;
@@ -680,6 +685,71 @@ public class TopologyManagerTest
             }
             return true;
         }
+    }
+
+    /**
+     * An epoch counts for the earlier ones too when it is reported, so it must wait for them, also if it changes nothing itself
+     */
+    @Test
+    void epochIsReportedAfterEarlierEpochs()
+    {
+        AsyncResult.Settable<Void> synced = AsyncResults.settable();
+        List<Long> reported = new ArrayList<>();
+        TopologyManager manager = managerWithUnreadyEpoch(new EpochReady(2, DONE, synced, DONE, DONE), reported);
+        reportTopology(manager, 3);
+        Assertions.assertEquals(List.of(1L), reported);
+
+        synced.setSuccess(null);
+        Assertions.assertEquals(List.of(1L, 2L, 3L), reported);
+    }
+
+    @Test
+    void epochIsNotReportedAfterFailedEpoch()
+    {
+        AsyncResult.Settable<Void> failed = AsyncResults.settable();
+        List<Long> reported = new ArrayList<>();
+        TopologyManager manager = managerWithUnreadyEpoch(EpochReady.all(2, failed), reported);
+        reportTopology(manager, 3);
+        failed.setFailure(new RuntimeException());
+        reportTopology(manager, 4);
+        reportTopology(manager, 5);
+        Assertions.assertEquals(List.of(1L), reported);
+        Assertions.assertTrue(manager.epochReady(4, EpochReady::reads).isSuccess());
+    }
+
+    /**
+     * @param reported gets the epochs that the node reports as ready
+     */
+    private static TopologyManager managerWithUnreadyEpoch(EpochReady epoch2, List<Long> reported)
+    {
+        MockCluster.Clock time = new MockCluster.Clock(0);
+        Node node = createNode(ID, Topology.EMPTY, new MessageSink.NoOpSink(), time, new TestAgent(time), null);
+        TopologyManager manager = new TopologyManager(SUPPLIER, node, ignore -> {throw new UnsupportedOperationException();}, time, new DefaultTimeouts(time, Runnable::run))
+        {
+            @Override
+            protected EpochReady bootstrap(Supplier<EpochReady> bootstrap)
+            {
+                EpochReady ready = bootstrap.get();
+                return ready.epoch == 2 ? epoch2 : EpochReady.done(ready.epoch);
+            }
+        };
+        manager.addListener(new TopologyListener()
+        {
+            @Override
+            public void onReadyToCoordinate(Topology topology)
+            {
+                reported.add(topology.epoch());
+            }
+        });
+        manager.reportTopology(topology(1, shard(range(0, 100), idList(1, 2, 3), idSet(1, 2, 3))));
+        reportTopology(manager, 2);
+        return manager;
+    }
+
+    private static void reportTopology(TopologyManager manager, long epoch)
+    {
+        manager.reportTopology(topology(epoch, shard(range(0, 100), idList(1, 2, 3, 4, 5), idSet(1, 2, 3, 4, 5))));
+        Assertions.assertEquals(epoch, manager.epoch());
     }
 
     private static TopologyManager createTopologyManager()

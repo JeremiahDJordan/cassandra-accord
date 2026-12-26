@@ -464,7 +464,8 @@ public class TopologyManager
 
                 long epoch = topology.epoch;
                 Node.Id self = node.id();
-                innerReady.coordinate.invokeIfSuccess(() -> {
+                // peers take this as ready for all earlier epochs, so we have to wait for these too
+                epochReady.coordinate.invokeIfSuccess(() -> {
                     listeners.forEach(listener -> listener.onReadyToCoordinate(topology));
                     onReadyToCoordinate(self, epoch);
                 });
@@ -489,7 +490,15 @@ public class TopologyManager
         if (previous.epoch + 1 != next.epoch)
             throw new IllegalArgumentException("Attempted to order epochs but they are not next to each other... previous=" + previous.epoch + ", next=" + next.epoch);
         if (previous.coordinate.isDone() && previous.data.isDone() && previous.reads.isDone())
-            return next;
+        {
+            if (previous.coordinate.isSuccess())
+                return next;
+
+            // an epoch that isn't ready to coordinate must not be reported with a later one
+            return new EpochReady(next.epoch, next.active, next.refusing, next.notRefusing,
+                                  NestedAsyncResult.flatMap(previous.coordinate, ignore -> next.coordinate),
+                                  next.data, next.reads);
+        }
 
         return new EpochReady(next.epoch,
                               next.active,
