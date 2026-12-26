@@ -38,6 +38,7 @@ import accord.primitives.Timestamp;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
 
+import static accord.api.ProtocolModifiers.permitBacklogExecution;
 import static accord.coordinate.ExecutePath.BACKLOG;
 import static accord.coordinate.ExecutePath.RECOVER;
 import static accord.primitives.SaveStatus.ReadyToExecute;
@@ -73,6 +74,9 @@ public class ExecuteTxnBacklog implements NotifySink
             Ballot ballot = command.promised();
             FullRoute<?> route = (FullRoute<?>) command.route();
             Txn txn = command.partialTxn().reconstitute(route);
+            if (!permitBacklogExecution(txn))
+                return;
+
             Timestamp executeAt = command.executeAt();
             Deps deps = command.partialDeps().reconstitute(route);
             ExecutePath path = ballot.equals(Ballot.ZERO) ? BACKLOG : RECOVER;
@@ -87,7 +91,7 @@ public class ExecuteTxnBacklog implements NotifySink
                     else node.agent().onException(fail);
                 });
             });
-        });
+        }, node.agent());
     }
 
     @Override
