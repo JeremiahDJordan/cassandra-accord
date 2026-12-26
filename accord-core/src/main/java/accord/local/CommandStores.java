@@ -928,7 +928,8 @@ public abstract class CommandStores implements AsyncExecutorFactory
         if (epoch <= prev.global.epoch())
         {
             Invariants.require(node.isReplaying(), "Received topology with epoch %d <= %d, but we are not replaying", epoch, prev.global.epoch());
-            return new TopologyUpdate(prev, () -> done(epoch));
+            Topology previousTopology = node.topology().current();
+            return new TopologyUpdate(prev, () -> replay(node, prev, previousTopology, newTopology));
         }
 
         Topology newLocalTopology = newTopology.forNode(supplier.node.id()).trim();
@@ -937,6 +938,7 @@ public abstract class CommandStores implements AsyncExecutorFactory
 
         Ranges added = newLocalTopology.ranges().without(prev.local.ranges());
         Ranges subtracted = prev.local.ranges().without(newLocalTopology.ranges());
+        Ranges dropped = prev.global.ranges().without(newTopology.ranges());
 
         List<Supplier<EpochReady>> bootstrapUpdates = new ArrayList<>();
         List<ShardHolder> result = new ArrayList<>(prev.shards.length + added.size());
@@ -952,6 +954,10 @@ public abstract class CommandStores implements AsyncExecutorFactory
                 shard.ranges = shard.ranges().withRanges(newTopology.epoch(), current.without(subtracted));
                 bootstrapUpdates.add(shard.store.unbootstrap(epoch, shard.ranges, removeRanges));
             }
+
+            Ranges droppedRanges = shard.ranges().all().slice(dropped, Minimal);
+            if (!droppedRanges.isEmpty())
+                bootstrapUpdates.add(() -> EpochReady.all(epoch, shard.store.markDropped(epoch, droppedRanges)));
 
             Ranges regainedRanges = shard.ranges().all().slice(added, Minimal);
             if (!regainedRanges.isEmpty())
@@ -1014,6 +1020,25 @@ public abstract class CommandStores implements AsyncExecutorFactory
             previouslyOwned = previouslyOwned.prepend(epoch - 1, subtracted);
 
         return new TopologyUpdate(new Snapshot(result.toArray(new ShardHolder[0]), newLocalTopology, newTopology, previouslyOwned), bootstrap);
+    }
+
+    /**
+     * We can have been stopped before we had synced with the earlier replicas for this epoch, so sync if we haven't witnessed it
+     */
+    private static EpochReady replay(Node node, Snapshot snapshot, Topology previousTopology, Topology topology)
+    {
+        long epoch = topology.epoch();
+        // there is nothing to sync for new ranges, nor for those that no longer exist
+        Ranges mayRequireSync = previousTopology.ranges().slice(snapshot.global.ranges(), Minimal);
+        List<EpochReady> results = new ArrayList<>();
+        for (ShardHolder shard : snapshot.shards)
+        {
+            Ranges ranges = shard.ranges().allAt(epoch).slice(mayRequireSync, Minimal);
+            ranges = shard.store.unsafeGetRedundantBefore().removeLocallyRetired(ranges);
+            if (!ranges.isEmpty() && requiresSync(ranges, previousTopology, topology))
+                results.add(shard.store.refreshReadyToCoordinate(node, ranges, epoch).get());
+        }
+        return results.isEmpty() ? done(epoch) : EpochReady.merge(epoch, results);
     }
 
     private static boolean requiresSync(Ranges ranges, Topology oldTopology, Topology newTopology)
