@@ -64,6 +64,13 @@ public class GetMaxConflict extends RouteRequest.WithUnsynced<GetMaxConflict.Get
     }
 
     @Override
+    protected boolean permitsOverlaps()
+    {
+        // each store knows the conflicts of the epochs it owned, and we want the maximum of all of them
+        return true;
+    }
+
+    @Override
     protected void acceptInternal(GetMaxConflictOk reply, Throwable failure)
     {
         acceptReply(reply, failure);
