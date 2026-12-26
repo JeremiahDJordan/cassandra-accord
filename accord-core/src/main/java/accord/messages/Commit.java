@@ -320,7 +320,8 @@ public class Commit extends RouteRequest.WithUnsynced<CommitOrReadNack>
             Topologies commitTo;
             try
             {
-                commitTo = epochs.preciseEpochsIfExists(inform, txnId.epoch(), untilEpoch, ALL);
+                // the owners of earlier epochs may have been asked to pre-accept it
+                commitTo = epochs.preciseEpochsIfExists(inform, epochs.minEpoch(), untilEpoch, ALL);
             }
             catch (TopologyException e)
             {
@@ -359,7 +360,8 @@ public class Commit extends RouteRequest.WithUnsynced<CommitOrReadNack>
         @Override
         protected Cancellable submit()
         {
-            return node.commandStores().mapReduceConsume(txnId.epoch(), invalidateUntilEpoch, this);
+            // without a minimum epoch, so that it also reaches all stores of a range that we have lost and regained
+            return node.commandStores().mapReduceConsume(Long.MIN_VALUE, invalidateUntilEpoch, this);
         }
 
         @Override
