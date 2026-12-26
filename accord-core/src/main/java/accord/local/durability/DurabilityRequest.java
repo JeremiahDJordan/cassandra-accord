@@ -135,13 +135,6 @@ public class DurabilityRequest
         return achieved;
     }
 
-    synchronized boolean isDone(AbstractRanges ranges)
-    {
-        if (isDone())
-            return true;
-        return achieved.containsAll(ranges);
-    }
-
     void timeout()
     {
         if (result.tryFailure(new TimeoutException()))
