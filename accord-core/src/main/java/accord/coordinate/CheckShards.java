@@ -86,6 +86,13 @@ public abstract class CheckShards<R, U extends Participants<?>> extends ReadCoor
         node.send(id, new CheckStatus(txnId, unseekables, sourceEpoch, includeInfo, bumpBallot), executor, this, tracing);
     }
 
+    // we ask for what the replica has witnessed, not for data
+    @Override
+    protected boolean permitUnreadable()
+    {
+        return true;
+    }
+
     protected boolean isSufficient(Id from, CheckStatusOk ok) { return isSufficient(ok); }
     protected abstract boolean isSufficient(CheckStatusOk ok);
 
