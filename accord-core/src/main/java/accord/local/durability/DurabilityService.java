@@ -32,6 +32,7 @@ import org.slf4j.LoggerFactory;
 
 import accord.api.Timeouts.Timeout;
 import accord.api.TopologyListener;
+import accord.local.DurableBefore;
 import accord.local.Node;
 import accord.primitives.Ranges;
 import accord.primitives.SyncPoint;
@@ -201,16 +202,18 @@ public class DurabilityService implements TopologyListener
 
     private DurabilityRequest submit(DurabilityRequest request, boolean submitToShardHandler)
     {
-        request.report(node.durableBefore());
-        if (request.isDone())
+        if (request.report(node.durableBefore()))
         {
             logger.info("Durability request {} satisfied before submission", request);
+            request.reportSuccess();
         }
         else
         {
             register(request);
             logger.info("Requesting durability {}", request);
-            if (submitToShardHandler)
+            // may have been updated before we registered
+            report(request, node.durableBefore());
+            if (submitToShardHandler && !request.isDone())
                 shards.request(request);
         }
         return request;
@@ -240,6 +243,40 @@ public class DurabilityService implements TopologyListener
         synchronized (this)
         {
             requests.remove(request);
+        }
+    }
+
+    /**
+     * Another node's sync point can satisfy a request, and the replicas may no longer answer ours if its epoch has been retired
+     */
+    public void onDurableBeforeUpdated()
+    {
+        // the caller persists DurableBefore and holds a lock, so it can't run the callbacks of the requests
+        if (!requestsThatCanUseDurableBefore().isEmpty())
+            node.scheduler().once(() -> {
+                for (DurabilityRequest request : requestsThatCanUseDurableBefore())
+                    report(request, node.durableBefore());
+            }, 0, MICROSECONDS);
+    }
+
+    private synchronized List<DurabilityRequest> requestsThatCanUseDurableBefore()
+    {
+        List<DurabilityRequest> result = new ArrayList<>();
+        for (DurabilityRequest request : requests)
+        {
+            if (request.canUseDurableBefore())
+                result.add(request);
+        }
+        return result;
+    }
+
+    private void report(DurabilityRequest request, DurableBefore durableBefore)
+    {
+        if (request.report(durableBefore))
+        {
+            unregister(request);
+            logger.info("Completed durability {}.", request);
+            request.reportSuccess();
         }
     }
 

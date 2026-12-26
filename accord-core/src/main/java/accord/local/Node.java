@@ -339,6 +339,7 @@ public class Node implements NodeCommandStoreService, UncaughtExceptionListener.
         {
             durableBeforeLock.unlock();
         }
+        durabilityService.onDurableBeforeUpdated();
     }
 
     public AsyncResult<?> markDurable(Ranges ranges, TxnId majorityBefore, TxnId universalBefore)
