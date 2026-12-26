@@ -1,0 +1,139 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package accord.coordinate;
+
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+
+import accord.api.Result;
+import accord.api.TopologySorter;
+import accord.coordinate.ExecuteFlag.CoordinationFlags;
+import accord.impl.mock.MockCluster;
+import accord.impl.mock.MockStore;
+import accord.local.Node;
+import accord.local.Node.Id;
+import accord.primitives.Ballot;
+import accord.primitives.Deps;
+import accord.primitives.FullRoute;
+import accord.primitives.Keys;
+import accord.primitives.Txn;
+import accord.primitives.TxnId;
+import accord.topology.Shard;
+import accord.topology.ShardSelection;
+import accord.topology.Topologies;
+import accord.topology.Topology;
+import accord.utils.SortedArrays.SortedArrayList;
+import accord.utils.async.AsyncChainUtils;
+import accord.utils.async.AsyncResult;
+import accord.utils.async.AsyncResults;
+
+import static accord.Utils.id;
+import static accord.Utils.idList;
+import static accord.Utils.idSet;
+import static accord.Utils.shard;
+import static accord.Utils.writeTxn;
+import static accord.impl.IntKey.keys;
+import static accord.impl.IntKey.range;
+import static accord.primitives.Routable.Domain.Key;
+import static accord.primitives.Txn.Kind.Write;
+
+/**
+ * Node 4 executes a recovered transaction, and all replicas of its key are catching up
+ */
+public class ExecuteTxnTest
+{
+    private static final Keys KEYS = keys(150);
+    private static final Txn BLIND_WRITE = new Txn.InMemory(KEYS, MockStore.read(Keys.EMPTY), MockStore.QUERY, MockStore.update(KEYS));
+
+    @Test
+    public void unreadableReplicasExecuteWithoutRead() throws Exception
+    {
+        execute(BLIND_WRITE, idList());
+    }
+
+    @Test
+    public void unreadableReplicasAreNotAskedForData()
+    {
+        assertExhausted(writeTxn(KEYS), idList());
+    }
+
+    @Test
+    public void staleReplicasAreNotAsked()
+    {
+        assertExhausted(BLIND_WRITE, idList(1, 2, 3));
+    }
+
+    private static void assertExhausted(Txn txn, SortedArrayList<Id> stale)
+    {
+        ExecutionException e = Assertions.assertThrows(ExecutionException.class, () -> execute(txn, stale));
+        Assertions.assertTrue(e.getCause() instanceof Exhausted, () -> e.getCause().toString());
+    }
+
+    private static void execute(Txn txn, SortedArrayList<Id> stale) throws Exception
+    {
+        // node 4 needs a command store to coordinate
+        Shard other = shard(range(0, 100), idList(4), idSet(4));
+        Shard shard = shard(range(100, 200), idList(1, 2, 3), idSet(1, 2, 3));
+        try (MockCluster cluster = MockCluster.builder()
+                                              .nodes(4)
+                                              .topology(new Topology(1, Shard.NO_NODES, Shard.NO_NODES, stale, other, shard))
+                                              .topologySorter(new Unreadable())
+                                              .build())
+        {
+            Node node = cluster.get(4);
+            TxnId txnId = node.nextTxnIdWithDefaultFlags(KEYS, Write, Key);
+            FullRoute<?> route = node.computeRoute(txnId, KEYS);
+            Topologies topologies = node.topology().active().withUnsyncedEpochs(route, txnId, txnId);
+            AsyncResult.Settable<Result> executed = AsyncResults.settable();
+            new ExecuteTxn(node, node.someExclusiveExecutor(), topologies, route, Ballot.MAX, ExecutePath.RECOVER, CoordinationFlags.none(),
+                           txnId, txn, txnId, Deps.NONE, Deps.NONE, executed.settingCallback()).start();
+            AsyncChainUtils.getUninterruptibly(executed, 10, TimeUnit.SECONDS);
+        }
+    }
+
+    private static class Unreadable implements TopologySorter.Supplier, TopologySorter
+    {
+        @Override
+        public TopologySorter get(Topology topology)
+        {
+            return this;
+        }
+
+        @Override
+        public TopologySorter get(Topologies topologies)
+        {
+            return this;
+        }
+
+        @Override
+        public int compare(Id node1, Id node2, ShardSelection shards)
+        {
+            return node1.compareTo(node2);
+        }
+
+        @Override
+        public NodeStatus status(Id node)
+        {
+            return node.equals(id(4)) ? NodeStatus.HEALTHY : NodeStatus.UNREADABLE;
+        }
+    }
+}

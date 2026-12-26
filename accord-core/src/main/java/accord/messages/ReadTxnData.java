@@ -21,7 +21,9 @@ package accord.messages;
 import javax.annotation.Nullable;
 
 import accord.coordinate.ExecuteFlag.ExecuteFlags;
+import accord.local.LogFaultException;
 import accord.local.Node;
+import accord.local.SafeCommandStore;
 import accord.primitives.PartialTxn;
 import accord.primitives.Participants;
 import accord.primitives.Timestamp;
@@ -74,6 +76,13 @@ public class ReadTxnData extends ReadData
     protected ExecuteOn executeOn()
     {
         return EXECUTE_ON;
+    }
+
+    @Override
+    protected CommitOrReadNack refuseInternal(SafeCommandStore safeStore)
+    {
+        // the coordinator counts a reply towards a stable quorum, even if its ranges are unavailable
+        throw new LogFaultException();
     }
 
     @Override
