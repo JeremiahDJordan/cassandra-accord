@@ -137,7 +137,8 @@ public abstract class AbstractReplayer implements Journal.Replayer
                 if (replay.includes(TO_COMMAND_STORE))
                     Commands.maybeExecute(safeStore, safeCommand, command, false, true);
             }
-            else if (command.saveStatus().compareTo(Applying) >= 0 && command.saveStatus().compareTo(TruncatedApplyWithOutcome) <= 0)
+            // a truncated command is already durable in the data store for all ranges it executes on
+            else if (command.saveStatus().compareTo(Applying) >= 0 && command.saveStatus().compareTo(TruncatedApplyWithOutcome) < 0)
             {
                 if (command.txnId().is(Write) && replay.includes(TO_DATA_STORE))
                 {
