@@ -695,7 +695,7 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
 
         static Ranges withoutRetired(Bounds bounds, @Nonnull Ranges notRetired)
         {
-            return withoutRetired(bounds, notRetired, b -> b.maxBound(SHARD_APPLIED));
+            return bounds == null || !bounds.isRetiredAndApplied() ? notRetired : notRetired.without(Ranges.of(bounds.range));
         }
 
         static Ranges withoutLocallyRetired(Bounds bounds, @Nonnull Ranges notRetired)
@@ -833,6 +833,14 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
         public boolean isRetired()
         {
             return endEpoch <= maxBoundBoth(SHARD_APPLIED, LOCALLY_SYNCED).epoch();
+        }
+
+        /**
+         * As {@link #isRetired()}, but also false if we haven't applied everything from before the loss, as we were still bootstrapping
+         */
+        public boolean isRetiredAndApplied()
+        {
+            return endEpoch <= maxBoundBoth(SHARD_APPLIED, LOCALLY_APPLIED).epoch();
         }
 
         public boolean isLocallyRetired()
