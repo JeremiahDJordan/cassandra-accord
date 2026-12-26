@@ -154,9 +154,12 @@ abstract class CoordinatePreAccept<T> extends AbstractCoordinatePreAccept<T, Pre
         {
             BiConsumer<?, Throwable> callback = finishAndTakeCallback();
             proposeAndCommitInvalidate(node, executor, Ballot.ZERO, txnId, scope.homeKey(), scope, txnId, tracing, (success, invalidated) -> {
-                failure.addSuppressed(invalidated);
-                ThrowableSafety.safeFail(callback, failure, node);
-                node.agent().coordinatorEvents().onFailed(failure, txnId, scope, this);
+                // if it was not invalidated it can still be recovered and executed, which must not be reported as overload
+                boolean isUndecided = failure instanceof Rejected && ((Rejected) failure).isOverloaded() && !(invalidated instanceof Invalidated);
+                Throwable report = isUndecided ? invalidated : failure;
+                report.addSuppressed(isUndecided ? failure : invalidated);
+                ThrowableSafety.safeFail(callback, report, node);
+                node.agent().coordinatorEvents().onFailed(report, txnId, scope, this);
             });
         }
     }
