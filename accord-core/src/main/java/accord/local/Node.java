@@ -122,6 +122,7 @@ import static accord.primitives.Txn.Kind.Read;
 import static accord.primitives.Txn.Kind.Write;
 import static accord.primitives.TxnId.Cardinality.Any;
 import static accord.primitives.TxnId.Cardinality.cardinality;
+import static accord.primitives.TxnId.FastPath.PrivilegedCoordinatorWithDeps;
 import static accord.primitives.TxnId.FastPath.Unoptimised;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -743,8 +744,18 @@ public class Node implements NodeCommandStoreService, UncaughtExceptionListener.
         if (!epochs.hasEpoch(epoch) || !usePrivilegedCoordinator())
             return defaultMediumPath().bit();
 
-        TxnId.FastPath fastPath = ensurePermitted(epochs.selectFastPath(keys, epoch));
+        TxnId.FastPath fastPath = ensureReady(ensurePermitted(epochs.selectFastPath(keys, epoch)), epochs, epoch);
         return fastPath.bits | defaultMediumPath().bit();
+    }
+
+    /**
+     * Recovery infers from the dependencies of a {@link TxnId.FastPath#PrivilegedCoordinatorWithDeps} coordinator that it
+     * has rejected an earlier transaction. A node that has regained a range may have voted for a transaction that it no longer
+     * knows. Once it is ready to coordinate, it has learned of those that can still be decided.
+     */
+    private static TxnId.FastPath ensureReady(TxnId.FastPath fastPath, ActiveEpochs epochs, long epoch)
+    {
+        return fastPath == PrivilegedCoordinatorWithDeps && !epochs.getKnown(epoch).epochReady().coordinate.isSuccess() ? Unoptimised : fastPath;
     }
 
     public TxnId nextTxnId(Txn txn, TxnId.FastPath fastPath, TxnId.MediumPath mediumPath)
@@ -759,6 +770,7 @@ public class Node implements NodeCommandStoreService, UncaughtExceptionListener.
         fastPath = ensurePermitted(fastPath);
         if (fastPath != Unoptimised && (!epochs.hasEpoch(epoch) || !epochs.supportsPrivilegedFastPath(keys, epoch)))
             fastPath = Unoptimised;
+        fastPath = ensureReady(fastPath, epochs, epoch);
 
         Cardinality cardinality = cardinality(domain, keys);
         return newTxnId(epoch, now, kind, domain, cardinality, fastPath.bits | mediumPath.bit(), id);
