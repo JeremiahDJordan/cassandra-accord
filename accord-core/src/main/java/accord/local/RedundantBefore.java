@@ -677,6 +677,14 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
             return notWitnessed;
         }
 
+        static Ranges withoutShardAndLocallyApplied(Bounds entry, @Nonnull Ranges notApplied, TxnId txnId)
+        {
+            if (entry == null || txnId.compareTo(entry.maxBoundBoth(SHARD_APPLIED, LOCALLY_APPLIED)) > 0)
+                return notApplied;
+
+            return notApplied.without(Ranges.of(entry.range));
+        }
+
         static Ranges withoutLogUnavailableOrIncomplete(Bounds entry, @Nonnull Ranges hasLog, TxnId txnId)
         {
             if (entry == null || entry.outOfBounds(txnId))
@@ -1086,6 +1094,14 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
     public Ranges removeWitnessed(TxnId txnId, Ranges ranges)
     {
         return foldl(ranges, Bounds::withoutWitnessed, ranges, txnId);
+    }
+
+    /**
+     * The ranges for which we know that all replicas have applied the sync point, and have applied it ourselves
+     */
+    Ranges sliceToShardAndLocallyApplied(TxnId syncId, Ranges ranges)
+    {
+        return ranges.without(foldl(ranges, Bounds::withoutShardAndLocallyApplied, ranges, syncId));
     }
 
     public Ranges removeLogUnavailableOrIncomplete(TxnId txnId, Ranges ranges)

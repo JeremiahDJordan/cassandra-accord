@@ -401,9 +401,11 @@ public abstract class SafeCommandStore implements RangesForEpochSupplier, Redund
                 TxnId txnId = deps.txnIdWithFlags(i);
                 if (txnId.is(SHARD_BOUND))
                 {
-                    // TODO (required): document the justification for this - why are we marking LOCALLY_WITNESSED rather than e.g. SHARD_APPLIED?
-                    Ranges ranges = deps.ranges(txnId).slice(ranges().all(), Minimal);
-                    addRedundantBefore = RedundantBefore.merge(addRedundantBefore, RedundantBefore.create(ranges, txnId, LOCALLY_WITNESSED_ONLY));
+                    // all replicas have applied this, us included, so we have witnessed what the replicas of earlier epochs decided;
+                    // the bound of a replica that has rebootstrapped has the same flag, but not all replicas may have applied it
+                    Ranges ranges = redundantBefore().sliceToShardAndLocallyApplied(txnId, deps.ranges(txnId).slice(ranges().all(), Minimal));
+                    if (!ranges.isEmpty())
+                        addRedundantBefore = RedundantBefore.merge(addRedundantBefore, RedundantBefore.create(ranges, txnId, LOCALLY_WITNESSED_ONLY));
                 }
             }
             // TODO (expected): we should be able to use unsafeUpsertRedundantBefore here as the implementation will replay deps
