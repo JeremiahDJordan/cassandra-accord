@@ -107,17 +107,24 @@ extends SafeCommandStore
                 return with;
 
             List<RoutingKey> unavailable = null;
+            boolean triedCaches = false;
             for (int i = 0 ; i < withKeys.size() ; ++i)
             {
                 RoutingKey key = (RoutingKey) withKeys.get(i);
-                if (isPresent(key))
-                    continue;
+                SafeCommandsForKey safeCfk = getInternal(key);
+                if (safeCfk == null)
+                {
+                    if (!triedCaches && caches == null)
+                        caches = tryGetCaches();
+                    triedCaches = true;
 
-                if (unavailable == null && caches == null)
-                    caches = tryGetCaches();
-
-                if (ifLoadedInternal(caches, key) != null)
+                    if (ifLoadedInternal(caches, key) != null)
+                        continue;
+                }
+                else if (safeCfk.isSafe()) // otherwise declared, but not loaded for this run
+                {
                     continue;
+                }
 
                 if (unavailable == null)
                     unavailable = new ArrayList<>();
@@ -174,11 +181,6 @@ extends SafeCommandStore
     private boolean isPresentOrLoadedInternal(@Nonnull Caches caches, RoutingKey key)
     {
         return getInternal(key) != null || ifLoadedInternal(caches, key) != null;
-    }
-
-    private boolean isPresent(RoutingKey key)
-    {
-        return getInternal(key) != null;
     }
 
     protected CFK ifLoadedInternal(@Nullable Caches caches, RoutingKey key)

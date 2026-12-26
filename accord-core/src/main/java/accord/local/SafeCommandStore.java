@@ -310,7 +310,7 @@ public abstract class SafeCommandStore implements RangesForEpochSupplier, Redund
             if (safeCfk == null)
                 return null;
         }
-        else if (safeCfk.isUninitialised())
+        else if (!safeCfk.isSafe())
         {
             return null;
         }
@@ -323,7 +323,7 @@ public abstract class SafeCommandStore implements RangesForEpochSupplier, Redund
         SafeCommandsForKey safeCfk = getInternal(key);
         if (safeCfk != null)
         {
-            if (safeCfk.isUninitialised())
+            if (!safeCfk.isSafe())
                 return null;
             return maybeCleanup(safeCfk);
         }
