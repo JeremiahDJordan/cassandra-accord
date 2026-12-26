@@ -156,6 +156,8 @@ public class FetchData extends CheckShards<FetchData.FetchResult, Route<?>>
         this.maxRoute = maxRoute;
         Invariants.requireArgument(routeWithHomeKey.contains(route.homeKey()), "route %s does not contain %s", routeWithHomeKey, route.homeKey());
         this.target = target;
+        // the replicas that are asked first may be those that have missed it
+        askAllWithoutData();
     }
 
     private static Object fetchData(Node node, Route<?> route, Route<?> maxRoute, FetchRequest req)
