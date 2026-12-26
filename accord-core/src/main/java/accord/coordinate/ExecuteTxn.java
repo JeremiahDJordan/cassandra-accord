@@ -268,6 +268,14 @@ public class ExecuteTxn extends ReadCoordinator<Result, ReadReply>
         }
     }
 
+    // Without a read, the reply only says that the replica could execute the transaction, and which hlc it requires.
+    // A stale replica may have missed earlier transactions, so its hlc can be too low.
+    @Override
+    protected boolean permitUnreadable(Id replica)
+    {
+        return txn.read().keys().isEmpty() && !node.topology().current().staleIds().contains(replica);
+    }
+
     @Override
     protected void start(List<Id> readFrom)
     {
