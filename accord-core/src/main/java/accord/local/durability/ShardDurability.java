@@ -122,6 +122,10 @@ public class ShardDurability
         int retries;
 
         Cancellable scheduled;
+        /**
+         * true if active is part of the cycle and waits for its next attempt; a request doesn't wait for it
+         */
+        boolean backingOff;
 
         Ranges active;
         DurabilityRequest activeRequest;
@@ -341,18 +345,43 @@ public class ShardDurability
                 currentSplits = Math.min(currentSplits * 2, maxSplits);
                 logger.info("Increased numberOfSplits to {} for shard {}", currentSplits, shard.range);
             }
+            if (activeRequest == null && waiting != null)
+            {
+                startWaiting();
+                return;
+            }
+
             long retryDelay = activeRequest != null
                               ? node.agent().retrySyncPointDelay(node, retries, MICROSECONDS)
                               : node.agent().retryBackgroundSyncPointDelay(node, retries, nodeOffset, shard.rf(), MICROSECONDS);
             if (activeRequest != null) logger.info("Retrying {} for {} in {}s", ranges, activeRequest.requestedBy, String.format("%.2f", retryDelay/1000_000.0));
             else logger.debug("Retrying {} in {}s", ranges, String.format("%.2f", retryDelay/1000_000.0));
+            backingOff = activeRequest == null;
+            Ranges retrying = active;
             scheduled = node.scheduler().selfRecurring(() -> {
                 synchronized (this)
                 {
+                    // a request may have started while we waited for the lock
+                    if (active != retrying)
+                        return;
+
+                    backingOff = false;
                     scheduled = null;
                     start();
                 }
             }, retryDelay, MICROSECONDS);
+        }
+
+        /**
+         * Lets a request go first; the active part of the cycle starts over after it
+         */
+        private void startWaiting()
+        {
+            backingOff = false;
+            if (activeIndex >= 0)
+                nextIndex = activeIndex;
+            active = null;
+            updateActive();
         }
 
         synchronized void start()
@@ -440,7 +469,15 @@ public class ShardDurability
                     tail = tail.next;
                 tail.next = new Waiting(request, Ranges.of(range));
             }
-            updateActive();
+
+            if (backingOff)
+            {
+                if (scheduled != null)
+                    scheduled.cancel();
+                scheduled = null;
+                startWaiting();
+            }
+            else updateActive();
             return true;
         }
     }
