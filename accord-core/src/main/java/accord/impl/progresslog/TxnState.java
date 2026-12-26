@@ -70,7 +70,7 @@ public class TxnState extends WaitingState implements ExecutionContext
                 Invariants.require(newDelay >= 0);
                 break;
             case Queued:
-                if (owner.isCatchingUp())
+                if (owner.isCatchingUp() && (updated == TxnStateKind.Home ? homeRunCounter() : waitingRunCounter()) == 0)
                 {
                     newDelay = 1;
                 }
