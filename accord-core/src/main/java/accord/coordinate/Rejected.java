@@ -30,20 +30,38 @@ import accord.utils.Invariants;
  */
 public class Rejected extends Invalidated
 {
+    private final boolean isOverloaded;
+
     public static Rejected rejected(Agent agent, TxnId txnId, @Nullable RoutingKey homeKey)
     {
         agent.coordinatorEvents().onRejected(txnId);
-        return new Rejected(txnId, homeKey);
+        return new Rejected(txnId, homeKey, false);
     }
 
-    private Rejected(TxnId txnId, @Nullable RoutingKey homeKey)
+    public static Rejected overloaded(Agent agent, TxnId txnId, @Nullable RoutingKey homeKey)
+    {
+        agent.coordinatorEvents().onRejected(txnId);
+        return new Rejected(txnId, homeKey, true);
+    }
+
+    private Rejected(TxnId txnId, @Nullable RoutingKey homeKey, boolean isOverloaded)
     {
         super(txnId, homeKey);
+        this.isOverloaded = isOverloaded;
     }
 
     private Rejected(TxnId txnId, @Nullable RoutingKey homeKey, Rejected cause)
     {
         super(txnId, homeKey, cause);
+        this.isOverloaded = cause.isOverloaded;
+    }
+
+    /**
+     * True if the replicas asked for the rejection because too many earlier transactions had not applied (see {@link Agent#softReject})
+     */
+    public boolean isOverloaded()
+    {
+        return isOverloaded;
     }
 
     @Override
