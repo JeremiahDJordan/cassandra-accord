@@ -919,6 +919,10 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
         TxnId minShardAndLocallyRedundantBefore = TxnId.MAX, minGcBefore = TxnId.MAX;
         long minGcHlcBefore = Long.MAX_VALUE;
         long maxStartEpoch = 0, minEndEpoch = Long.MAX_VALUE;
+        boolean allRetired = true;
+        for (Bounds bounds : values)
+            allRetired &= bounds == null || bounds.isRetired();
+
         for (Bounds bounds : values)
         {
             if (bounds == null)
@@ -933,9 +937,13 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
                 TxnId gcBefore = bounds.maxBound(GC_BEFORE);
                 if (gcBefore.compareTo(maxGcBefore) > 0)
                     maxGcBefore = gcBefore;
-                if (gcBefore.compareTo(minGcBefore) < 0)
-                    minGcBefore = gcBefore;
-                minGcHlcBefore = Math.min(gcBefore.hlc(), minGcHlcBefore);
+                // the bounds of a range we have lost don't advance once it is retired, and we no longer need its transactions
+                if (allRetired || !bounds.isRetired())
+                {
+                    if (gcBefore.compareTo(minGcBefore) < 0)
+                        minGcBefore = gcBefore;
+                    minGcHlcBefore = Math.min(gcBefore.hlc(), minGcHlcBefore);
+                }
             }
             {
                 TxnId shardAndLocallyRedundantBefore = bounds.shardAndLocallyRedundantBefore();
