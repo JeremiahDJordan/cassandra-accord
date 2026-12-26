@@ -544,8 +544,9 @@ public class DurabilityQueue
             else
             {
                 requestor = " requested by " + request.requestedBy;
-                isDone = request.isDone(ranges);
+                // read only once, as it can grow meanwhile
                 achieved = request.achieved().slice(ranges, Minimal);
+                isDone = request.isDone() || achieved.containsAll(ranges);
                 if (!isDone && request.require.including != null)
                 {
                     Topology topology = adapter.currentTopology();
