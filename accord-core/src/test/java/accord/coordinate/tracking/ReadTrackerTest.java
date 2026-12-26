@@ -20,6 +20,7 @@ package accord.coordinate.tracking;
 
 import accord.local.Node.Id;
 import accord.primitives.Ranges;
+import accord.topology.Shard;
 import accord.topology.Topologies;
 import accord.topology.Topology;
 import accord.topology.TopologyUtils;
@@ -188,6 +189,120 @@ public class ReadTrackerTest
 
         responses.recordReadSuccess(ids[0]);
         assertResponseState(responses, true, false);
+    }
+
+    private static ReadTracker askAll(Shard ... shards)
+    {
+        ReadTracker tracker = new TestReadTracker(topologies(topology(shards)));
+        tracker.askAllWithoutData();
+        return tracker;
+    }
+
+    @Test
+    void quorumWithoutData()
+    {
+        ReadTracker tracker = new TestReadTracker(topologies(topology(topology.get(0))));
+        tracker.recordInFlightRead(ids[0]);
+        Assertions.assertEquals(RequestStatus.NoChange, tracker.recordQuorumReadSuccess(ids[0]));
+        tracker.recordInFlightRead(ids[1]);
+        Assertions.assertEquals(RequestStatus.Success, tracker.recordQuorumReadSuccess(ids[1]));
+        assertResponseState(tracker, false, false);
+    }
+
+    @Test
+    void askAllFindsDataOnLastReplica()
+    {
+        ReadTracker tracker = askAll(topology.get(0));
+        askWithoutData(tracker, ids[0], ids[1]);
+
+        tracker.recordInFlightRead(ids[2]);
+        Assertions.assertEquals(RequestStatus.Success, tracker.recordReadSuccess(ids[2]));
+        assertResponseState(tracker, true, false);
+    }
+
+    @Test
+    void askAllWithoutDataOnAnyReplica()
+    {
+        ReadTracker tracker = askAll(topology.get(0));
+        askWithoutData(tracker, ids[0], ids[1]);
+
+        tracker.recordInFlightRead(ids[2]);
+        Assertions.assertEquals(RequestStatus.Success, tracker.recordQuorumReadSuccess(ids[2]));
+        assertResponseState(tracker, false, false);
+    }
+
+    @Test
+    void askAllWithFailureOfLastReplica()
+    {
+        ReadTracker tracker = askAll(topology.get(0));
+        askWithoutData(tracker, ids[0], ids[1]);
+
+        tracker.recordInFlightRead(ids[2]);
+        Assertions.assertEquals(RequestStatus.Success, tracker.recordFailure(ids[2]));
+        assertResponseState(tracker, false, false);
+    }
+
+    @Test
+    void askAllDoesNotWaitForSlowReplica()
+    {
+        ReadTracker tracker = askAll(topology.get(0));
+        askWithoutData(tracker, ids[0], ids[1]);
+
+        tracker.recordInFlightRead(ids[2]);
+        Assertions.assertEquals(RequestStatus.Success, tracker.recordSlowResponse(ids[2]));
+        assertResponseState(tracker, false, false);
+    }
+
+    @Test
+    void askAllWithSlowFirstReplica()
+    {
+        ReadTracker tracker = askAll(topology.get(0));
+        tracker.recordInFlightRead(ids[0]);
+        Assertions.assertEquals(RequestStatus.NoChange, tracker.recordSlowResponse(ids[0]));
+        askWithoutData(tracker, ids[1]);
+
+        tracker.recordInFlightRead(ids[2]);
+        Assertions.assertEquals(RequestStatus.Success, tracker.recordQuorumReadSuccess(ids[2]));
+        assertResponseState(tracker, false, false);
+    }
+
+    @Test
+    void askAllFailsWithoutQuorum()
+    {
+        ReadTracker tracker = askAll(topology.get(0));
+        askWithoutData(tracker, ids[0]);
+        tracker.recordInFlightRead(ids[1]);
+        Assertions.assertEquals(RequestStatus.NoChange, tracker.recordFailure(ids[1]));
+        tracker.recordInFlightRead(ids[2]);
+        Assertions.assertEquals(RequestStatus.Failed, tracker.recordFailure(ids[2]));
+        assertResponseState(tracker, false, true);
+    }
+
+    @Test
+    void askAllMultiShard()
+    {
+        /*
+        (000, 100](100, 200]
+        [1, 2, 3] [2, 3, 4]
+         */
+        ReadTracker tracker = askAll(topology.get(0), topology.get(1));
+        askWithoutData(tracker, ids[1], ids[2]);
+
+        tracker.recordInFlightRead(ids[0]);
+        tracker.recordInFlightRead(ids[3]);
+        // the first shard has the data, the second has only a quorum without it
+        Assertions.assertEquals(RequestStatus.NoChange, tracker.recordReadSuccess(ids[0]));
+        Assertions.assertEquals(RequestStatus.Success, tracker.recordFailure(ids[3]));
+        assertResponseState(tracker, false, false);
+    }
+
+    private static void askWithoutData(ReadTracker tracker, Id ... from)
+    {
+        for (Id id : from)
+        {
+            tracker.recordInFlightRead(id);
+            Assertions.assertEquals(RequestStatus.NoChange, tracker.recordQuorumReadSuccess(id));
+        }
     }
 
     private static void assertContacts(Set<Id> expect, ReadTracker tracker)

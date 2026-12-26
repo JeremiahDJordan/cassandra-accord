@@ -54,6 +54,8 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
     {
         protected boolean hasData = false;
         protected int quorum; // if !hasData, a slowPathQuorum will trigger success
+        private boolean askAll; // if a quorum without data should only trigger success once there is nobody else to ask
+        private boolean hasQuorumSuccess;
         protected int inflight;
         protected int contacted;
         protected int slow;
@@ -75,6 +77,9 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
         {
             Invariants.require(!hasFailed());
             ++slow;
+
+            if (trySucceedWithQuorum())
+                return Success;
 
             if (shouldRead() && canRead())
                 return SendMore;
@@ -140,10 +145,19 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
             if (hadSucceeded)
                 return NoChange;
 
-            if (quorum == shard.slowQuorumSize)
-                return Success;
-
             return ensureProgressOrFail();
+        }
+
+        private boolean trySucceedWithQuorum()
+        {
+            if (hasSucceeded() || !hasReachedQuorum())
+                return false;
+
+            // don't wait for a slow replica
+            if (askAll && (canRead() || inflight > slow))
+                return false;
+
+            return hasQuorumSuccess = true;
         }
 
         public ShardOutcomes recordReadFailure(boolean isSlow)
@@ -163,6 +177,9 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
 
         private ShardOutcomes ensureProgressOrFail()
         {
+            if (trySucceedWithQuorum())
+                return Success;
+
             if (!shouldRead())
                 return NoChange;
 
@@ -179,7 +196,7 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
 
         public boolean hasSucceeded()
         {
-            return hasData() || hasReachedQuorum();
+            return hasData() || hasQuorumSuccess;
         }
 
         boolean hasInFlight()
@@ -235,6 +252,18 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
         this.candidates = new ArrayList<>(topologies.nodes().size());
         this.inflight = new IntHashSet(topologies.nodes().size());
         this.waitingOnData = waitingOnShards;
+    }
+
+    /**
+     * Only accept a quorum of responses without data once no other replica can be asked, because one of them may have the data
+     */
+    protected final void askAllWithoutData()
+    {
+        for (ReadShardTracker tracker : trackers)
+        {
+            if (tracker != null)
+                tracker.askAll = true;
+        }
     }
 
     public boolean initialise(@Nullable Tracing tracing)

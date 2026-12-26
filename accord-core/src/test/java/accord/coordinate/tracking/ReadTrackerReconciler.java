@@ -34,9 +34,11 @@ public class ReadTrackerReconciler extends TrackerReconciler<ReadShardTracker, R
     static class InFlightCapturingReadTracker extends ReadTracker
     {
         final List<Node.Id> inflight = new ArrayList<>();
-        public InFlightCapturingReadTracker(Topologies topologies)
+        public InFlightCapturingReadTracker(Topologies topologies, boolean askAll)
         {
             super(topologies);
+            if (askAll)
+                askAllWithoutData();
             initialise(null);
         }
 
@@ -49,7 +51,7 @@ public class ReadTrackerReconciler extends TrackerReconciler<ReadShardTracker, R
 
     ReadTrackerReconciler(RandomSource random, Topologies topologies)
     {
-        this(random, new InFlightCapturingReadTracker(topologies));
+        this(random, new InFlightCapturingReadTracker(topologies, random.nextBoolean()));
     }
 
     private ReadTrackerReconciler(RandomSource random, InFlightCapturingReadTracker tracker)
