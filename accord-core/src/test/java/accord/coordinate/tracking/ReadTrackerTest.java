@@ -18,9 +18,12 @@
 
 package accord.coordinate.tracking;
 
+import accord.api.TopologySorter;
+import accord.api.TopologySorter.NodeStatus;
 import accord.local.Node.Id;
 import accord.primitives.Ranges;
 import accord.topology.Shard;
+import accord.topology.ShardSelection;
 import accord.topology.Topologies;
 import accord.topology.Topology;
 import accord.topology.TopologyUtils;
@@ -28,7 +31,10 @@ import com.google.common.collect.Sets;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static accord.Utils.*;
@@ -294,6 +300,89 @@ public class ReadTrackerTest
         Assertions.assertEquals(RequestStatus.NoChange, tracker.recordReadSuccess(ids[0]));
         Assertions.assertEquals(RequestStatus.Success, tracker.recordFailure(ids[3]));
         assertResponseState(tracker, false, false);
+    }
+
+    /**
+     * A tracker for replicas 1, 2 and 3 that collects whom it contacts
+     */
+    private static ReadTracker contacting(List<Id> contacted, boolean permitUnreadable, Map<Id, NodeStatus> statuses)
+    {
+        TopologySorter sorter = new TopologySorter()
+        {
+            @Override
+            public int compare(Id node1, Id node2, ShardSelection shards)
+            {
+                return node2.id - node1.id;
+            }
+
+            @Override
+            public NodeStatus status(Id node)
+            {
+                return statuses.getOrDefault(node, NodeStatus.HEALTHY);
+            }
+        };
+        return new ReadTracker(new Topologies.Single(sorter, topology(topology.get(0))))
+        {
+            @Override
+            protected boolean permitUnreadable(Id replica)
+            {
+                return permitUnreadable;
+            }
+
+            @Override
+            protected RequestStatus trySendMore()
+            {
+                return trySendMore(List::add, contacted);
+            }
+        };
+    }
+
+    @Test
+    void unreadableIsAskedAfterReadable()
+    {
+        List<Id> contacted = new ArrayList<>();
+        ReadTracker tracker = contacting(contacted, true, Map.of(ids[0], NodeStatus.UNREADABLE));
+        Assertions.assertTrue(tracker.initialise(null));
+
+        tracker.trySendMore();
+        Assertions.assertEquals(List.of(ids[1]), contacted);
+        Assertions.assertEquals(RequestStatus.NoChange, tracker.recordFailure(ids[1]));
+        Assertions.assertEquals(List.of(ids[1], ids[2]), contacted);
+
+        // a slow replica can still answer
+        Assertions.assertEquals(RequestStatus.NoChange, tracker.recordSlowResponse(ids[2]));
+        Assertions.assertEquals(List.of(ids[1], ids[2]), contacted);
+        Assertions.assertEquals(RequestStatus.NoChange, tracker.recordFailure(ids[2]));
+        Assertions.assertEquals(List.of(ids[1], ids[2], ids[0]), contacted);
+        Assertions.assertEquals(RequestStatus.Success, tracker.recordReadSuccess(ids[0]));
+    }
+
+    @Test
+    void unreadableCountsTowardsQuorum()
+    {
+        List<Id> contacted = new ArrayList<>();
+        ReadTracker tracker = contacting(contacted, true, Map.of(ids[0], NodeStatus.UNREADABLE, ids[1], NodeStatus.UNREADABLE, ids[2], NodeStatus.UNAVAILABLE));
+        Assertions.assertTrue(tracker.initialise(null));
+
+        tracker.trySendMore();
+        Assertions.assertEquals(List.of(ids[0]), contacted);
+        Assertions.assertEquals(RequestStatus.NoChange, tracker.recordQuorumReadSuccess(ids[0]));
+        Assertions.assertEquals(List.of(ids[0], ids[1]), contacted);
+        Assertions.assertEquals(RequestStatus.Success, tracker.recordQuorumReadSuccess(ids[1]));
+    }
+
+    @Test
+    void unreadableIsNotAskedForData()
+    {
+        Map<Id, NodeStatus> statuses = Map.of(ids[0], NodeStatus.UNREADABLE, ids[1], NodeStatus.UNREADABLE, ids[2], NodeStatus.UNREADABLE);
+        Assertions.assertFalse(contacting(new ArrayList<>(), false, statuses).initialise(null));
+    }
+
+    @Test
+    void replicasBelowUnreadableAreNotAsked()
+    {
+        Map<Id, NodeStatus> statuses = Map.of(ids[0], NodeStatus.UNABLE_TO_CALCULATE_DEPS, ids[1], NodeStatus.UNABLE_TO_CALCULATE_DEPS, ids[2], NodeStatus.UNAVAILABLE);
+        Assertions.assertFalse(contacting(new ArrayList<>(), true, statuses).initialise(null));
     }
 
     private static void askWithoutData(ReadTracker tracker, Id ... from)

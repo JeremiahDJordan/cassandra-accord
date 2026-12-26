@@ -123,6 +123,13 @@ public class SynchronousRecoverAwait extends ReadCoordinator<InferredFastPath, R
         else invokeCallback(null, failure);
     }
 
+    // we ask for what the replica has witnessed, not for data
+    @Override
+    protected boolean permitUnreadable(Id replica)
+    {
+        return true;
+    }
+
     @Override
     protected void contact(Id to)
     {
