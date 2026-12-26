@@ -134,6 +134,21 @@ public abstract class ReadCoordinator<Result, Reply extends accord.messages.Repl
         this.callback = callback;
     }
 
+    /**
+     * Whether we need data from the replicas. If not, we also ask those that are catching up.
+     */
+    protected boolean needsData()
+    {
+        return true;
+    }
+
+    // a stale replica may have missed transactions that the others made durable without it
+    @Override
+    protected boolean permitUnreadable(Id replica)
+    {
+        return !needsData() && !node.topology().current().staleIds().contains(replica);
+    }
+
     protected abstract Action process(Id from, Reply reply);
     protected abstract void onDone(Success success, Throwable failure);
     protected abstract void contact(Id to);
