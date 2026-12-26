@@ -719,7 +719,9 @@ abstract class WaitingState extends HomeState
                         if (roundStart < slicedRoute.size())
                         {
                             int nextIndex;
-                            if (slicedRoute.equals(awaitRoute)) nextIndex = (int) slicedRoute.findNextSameKindIntersection(roundStart, (Unseekables) notReady, 0);
+                            // for the home key only we would fetch again without waiting for anything
+                            if (awaitRoute.isHomeKeyOnlyRoute()) nextIndex = -1;
+                            else if (slicedRoute.equals(awaitRoute)) nextIndex = (int) slicedRoute.findNextSameKindIntersection(roundStart, (Unseekables) notReady, 0);
                             else
                             {
                                 if (Invariants.expect(!state.hasAwaitStarted())) nextIndex = 0;
