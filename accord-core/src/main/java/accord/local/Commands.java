@@ -1640,6 +1640,13 @@ public class Commands
             return "NotifyWaitingOn{waiting=" + waitingId + ",on=" + loadDepId + '}';
         }
 
+        // must be unstoppable else nothing is registered for the dependency any more
+        @Override
+        public boolean isUnstoppable()
+        {
+            return true;
+        }
+
         @Override
         public TxnId additionalTxnId()
         {

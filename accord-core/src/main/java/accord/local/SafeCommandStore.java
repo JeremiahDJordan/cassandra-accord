@@ -632,6 +632,7 @@ public abstract class SafeCommandStore implements RangesForEpochSupplier, Redund
         @Override public boolean isIdempotent() { return true; }
         @Override public String reason() { return "Update Unmanaged CommandsForKey"; }
         @Override public String toString() { return describe(); }
+        @Override public boolean isUnstoppable() { return true; }
     }
 
     private static void updateUnmanagedCommandsForKey(SafeCommandStore safeStore, Unseekables<?> update, TxnId txnId, UpdateUnmanagedMode mode)
