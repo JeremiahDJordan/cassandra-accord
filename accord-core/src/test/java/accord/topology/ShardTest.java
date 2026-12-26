@@ -18,7 +18,10 @@
 
 package accord.topology;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
+import java.util.function.Predicate;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -151,15 +154,15 @@ public class ShardTest
         assertRecoveryQuorums(2, 2, 2, 1, LOST);
         assertRecoveryQuorums(3, 2, 2, 2, LOST, LOST);
         assertRecoveryQuorums(3, 3, 2, 2, LOST, LOST);
-        assertRecoveryQuorums(4, 3, 3, 2, 2, LOST, LOST);
+        assertRecoveryQuorums(4, 3, 3, 2, LOST, LOST, LOST);
         assertRecoveryQuorums(4, 4, 3, 3, LOST, LOST, LOST);
         assertRecoveryQuorums(5, 3, 3, 3, 3, LOST, LOST, LOST);
         assertRecoveryQuorums(5, 5, 3, 3, 3, LOST, LOST, LOST);
-        assertRecoveryQuorums(6, 4, 4, 4, 3, 3, LOST, LOST, LOST);
+        assertRecoveryQuorums(6, 4, 4, 4, 3, LOST, LOST, LOST, LOST);
         assertRecoveryQuorums(6, 5, 4, 4, 4, LOST, LOST, LOST, LOST);
         assertRecoveryQuorums(6, 6, 4, 4, 4, LOST, LOST, LOST, LOST);
         assertRecoveryQuorums(7, 7, 4, 4, 4, 4, LOST, LOST, LOST, LOST);
-        assertRecoveryQuorums(8, 5, 5, 5, 5, 4, 4, LOST, LOST, LOST, LOST);
+        assertRecoveryQuorums(8, 5, 5, 5, 5, 4, LOST, LOST, LOST, LOST, LOST);
         assertRecoveryQuorums(8, 6, 5, 5, 5, 5, LOST, LOST, LOST, LOST, LOST);
         assertRecoveryQuorums(8, 7, 5, 5, 5, 5, LOST, LOST, LOST, LOST, LOST);
         assertRecoveryQuorums(8, 8, 5, 5, 5, 5, LOST, LOST, LOST, LOST, LOST);
@@ -180,6 +183,113 @@ public class ShardTest
                 Assertions.assertEquals(expected[removed], shard.slowQuorumSize, message);
             }
         }
+    }
+
+    /**
+     * Nodes are hard removed one after the other, or several at once, and a coordinator may not know of the last ones yet
+     */
+    @Test
+    void quorumsOverlapIfNodesAreHardRemoved()
+    {
+        for (int rf = 1; rf <= 6; ++rf)
+        {
+            for (int electorate = Shard.slowQuorumSize(rf); electorate <= rf; ++electorate)
+            {
+                for (int removedLast = 0; removedLast < 1 << rf; ++removedLast)
+                {
+                    Shard last = shardWithout(rf, electorate, removedLast);
+                    if (last.hasLostQuorum())
+                        continue;
+
+                    int minFastQuorum = Math.min(last.simpleFastQuorumSize, Math.min(last.privilegedWithDepsFastQuorumSize, last.privilegedWithoutDepsFastQuorumSize));
+                    assertOverlap(last, removedLast, all(electorate), minFastQuorum);
+                    for (int removedFirst = 0; removedFirst < 1 << rf; ++removedFirst)
+                    {
+                        if ((removedFirst & ~removedLast) != 0)
+                            continue;
+
+                        Shard first = shardWithout(rf, electorate, removedFirst);
+                        assertOverlap(last, removedLast, all(rf) & ~removedFirst, first.slowQuorumSize);
+                        assertBootstrapIsSeen(last, removedLast, nodes(rf, first::countsForMinorityQuorum) & ~removedFirst, first.minorityQuorumSize());
+                    }
+                }
+            }
+        }
+    }
+
+    private static void assertOverlap(Shard shard, int removed, int nodes, int size)
+    {
+        for (int quorum : subsets(all(shard.rf) & ~removed, shard.slowQuorumSize))
+        {
+            for (int earlier : subsets(nodes, size))
+                Assertions.assertTrue((quorum & earlier) != 0, () -> shard + ": " + Integer.toBinaryString(quorum) + ' ' + Integer.toBinaryString(earlier));
+        }
+    }
+
+    /**
+     * Before a node bootstraps from a minority quorum, this has applied all earlier transactions. The bootstrapping node
+     * has them only as data and doesn't report them, so a quorum that contains any other node must contain one of these.
+     */
+    private static void assertBootstrapIsSeen(Shard shard, int removed, int applying, int size)
+    {
+        for (int bootstrapping = 1; bootstrapping < 1 << shard.rf; bootstrapping <<= 1)
+        {
+            for (int quorum : subsets(all(shard.rf) & ~removed, shard.slowQuorumSize))
+            {
+                if (quorum == bootstrapping)
+                    continue;
+                // otherwise the bootstrap can't finish
+                Assertions.assertTrue(shard.rf == 1 || Integer.bitCount(applying & ~bootstrapping) >= size, shard::toString);
+                for (int applied : subsets(applying & ~bootstrapping, size))
+                    Assertions.assertTrue((quorum & applied) != 0, () -> shard + ": " + Integer.toBinaryString(quorum) + ' ' + Integer.toBinaryString(applied));
+            }
+        }
+    }
+
+    private static int nodes(int rf, Predicate<Node.Id> include)
+    {
+        int nodes = 0;
+        for (int i = 0; i < rf; ++i)
+        {
+            if (include.test(id(i + 1)))
+                nodes |= 1 << i;
+        }
+        return nodes;
+    }
+
+    private static int all(int count)
+    {
+        return (1 << count) - 1;
+    }
+
+    private static List<Integer> subsets(int nodes, int size)
+    {
+        List<Integer> result = new ArrayList<>();
+        for (int subset = nodes; ; subset = (subset - 1) & nodes)
+        {
+            if (Integer.bitCount(subset) == size)
+                result.add(subset);
+            if (subset == 0)
+                return result;
+        }
+    }
+
+    // the nodes with the lowest ids are the electorate
+    private static Shard shardWithout(int rf, int electorate, int removed)
+    {
+        SortedArrayList<Node.Id> ids = ids(all(rf));
+        return Shard.create(IntKey.range(0, 100), ids, new HashSet<>(ids(all(electorate))), ids(removed), Shard.NO_FLAGS);
+    }
+
+    private static SortedArrayList<Node.Id> ids(int nodes)
+    {
+        List<Node.Id> ids = new ArrayList<>();
+        for (int i = 0; nodes >> i != 0; ++i)
+        {
+            if ((nodes >> i & 1) == 1)
+                ids.add(id(i + 1));
+        }
+        return SortedArrayList.ofSorted(ids.toArray(new Node.Id[0]));
     }
 
     @Test
