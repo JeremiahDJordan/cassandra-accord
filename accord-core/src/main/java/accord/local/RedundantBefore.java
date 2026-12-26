@@ -74,6 +74,7 @@ import static accord.local.RedundantStatus.Property.LOG_UNAVAILABLE;
 import static accord.local.RedundantStatus.Property.SHARD_APPLIED_HLC_BOUND;
 import static accord.local.RedundantStatus.Property.UNREADY;
 import static accord.local.RedundantStatus.Property.SHARD_APPLIED;
+import static accord.local.RedundantStatus.SomeStatus.SHARD_APPLIED_ONLY;
 import static accord.local.RedundantStatus.WAS_OWNED_SYNCED;
 import static accord.local.RedundantStatus.WAS_OWNED_ONLY;
 import static accord.local.RedundantStatus.WAS_OWNED_RETIRED;
@@ -260,7 +261,17 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
 
         private static TxnId depBound(TxnId[] bounds, int[] statuses)
         {
-            TxnId depBound = maxBound(bounds, statuses, shiftedMask(SHARD_APPLIED, SOME) | shiftedMask(LOCALLY_APPLIED, SOME));
+            TxnId depBound = TxnId.NONE;
+            long mask = shiftedMask(SHARD_APPLIED, SOME) | shiftedMask(LOCALLY_APPLIED, SOME);
+            for (int i = 0 ; i < bounds.length ; ++i)
+            {
+                // a min bound isn't a sync point that others can depend on
+                if ((statuses[i*2 + 1] & mask) == mask && !isMinBound(bounds[i]))
+                {
+                    depBound = bounds[i];
+                    break;
+                }
+            }
             if (maxBound(bounds, statuses, UNREADY).compareTo(depBound) > 0)
             {
                 depBound = TxnId.max(depBound, maxBound(bounds, statuses, LOG_INCOMPLETE));
@@ -1023,6 +1034,22 @@ public class RedundantBefore extends ReducingRangeMap<RedundantBefore.Bounds>
             builder.append(cur.start(), cur.end(), bounds.withRange(cur));
         }
         return builder.build();
+    }
+
+    /**
+     * The bounds to add for the ranges we have lost, once {@code epoch} is retired for {@code ranges}
+     */
+    RedundantBefore onEpochRetired(Ranges ranges, long epoch)
+    {
+        RedundantBefore result = EMPTY;
+        for (Bounds bounds : values)
+        {
+            if (bounds == null || !bounds.hasLostOwnership() || bounds.endEpoch > epoch + 1 || bounds.shardAppliedBefore().epoch() >= bounds.endEpoch)
+                continue;
+
+            result = merge(result, create(ranges.slice(Ranges.of(bounds.range), Minimal), TxnId.minForEpoch(bounds.endEpoch), SHARD_APPLIED_ONLY));
+        }
+        return result;
     }
 
     public static RedundantBefore merge(RedundantBefore a, RedundantBefore b)

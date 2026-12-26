@@ -174,6 +174,7 @@ public class TopologyManager
     private void onEpochRetired(Ranges ranges, long epoch, @Nullable TxnId txnId)
     {
         long removeCommandStoresBefore = 0;
+        Ranges newlyRetired;
         Topology topology = null;
         synchronized (this)
         {
@@ -197,7 +198,7 @@ public class TopologyManager
 
             if (epoch > active.currentEpoch)
                 ranges = pending.retired(ranges, epoch);
-            ranges = active.retired(ranges, epoch);
+            newlyRetired = active.retired(ranges, epoch);
             ActiveEpochs truncated = active.maybeTruncate();
             if (truncated != active)
             {
@@ -205,13 +206,14 @@ public class TopologyManager
                 removeCommandStoresBefore = truncated.minEpoch();
             }
         }
-        if (!ranges.isEmpty())
+        if (!newlyRetired.isEmpty())
         {
             for (TopologyListener listener : listeners)
-                listener.onEpochRetired(ranges, epoch, topology);
+                listener.onEpochRetired(newlyRetired, epoch, topology);
         }
         if (removeCommandStoresBefore > 0)
             node.commandStores().removeCommandStoresBefore(removeCommandStoresBefore);
+        node.commandStores().onEpochRetired(ranges, epoch);
     }
 
     public TopologySorter.Supplier sorter()
@@ -429,8 +431,10 @@ public class TopologyManager
 
                 ActiveEpoch active = new ActiveEpoch(node.id(), topology, epochReady, sorter.get(topology), this.active.current().ranges);
 
+                Ranges retired;
                 synchronized (this)
                 {
+                    retired = pending.retired;
                     active.recordClosed(pending.closed);
                     active.recordRetired(pending.retired);
                     pending.ready.forEach(active::onReadyToCoordinate);
@@ -467,6 +471,8 @@ public class TopologyManager
 
                 long epoch = topology.epoch;
                 Node.Id self = node.id();
+                if (!retired.isEmpty()) // the command stores only know what they have lost once the epoch is active
+                    innerReady.active.invokeIfSuccess(() -> node.commandStores().onEpochRetired(retired, epoch));
                 innerReady.coordinate.invokeIfSuccess(() -> {
                     listeners.forEach(listener -> listener.onReadyToCoordinate(topology));
                     onReadyToCoordinate(self, epoch);

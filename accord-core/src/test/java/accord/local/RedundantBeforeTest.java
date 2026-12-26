@@ -47,6 +47,7 @@ import org.assertj.core.api.Assertions;
 import static accord.impl.IntKey.routing;
 import static accord.local.RedundantStatus.ONLY_LE_MASK;
 import static accord.local.RedundantStatus.UNREADY_MERGE_MASK;
+import static accord.local.RedundantStatus.Property.SHARD_APPLIED;
 import static accord.local.RedundantStatus.Property.UNREADY;
 import static accord.local.RedundantStatus.SomeStatus.GC_BEFORE_AND_LOCALLY_DURABLE;
 import static accord.local.RedundantStatus.SomeStatus.LOCALLY_APPLIED_ONLY;
@@ -88,6 +89,22 @@ public class RedundantBeforeTest
         allRetired = RedundantBefore.merge(allRetired, RedundantBefore.create(Ranges.of(lostLast), last, SHARD_APPLIED_ONLY));
         Assertions.assertThat(allRetired.minGcBefore()).isGreaterThanOrEqualTo(later);
         Assertions.assertThat(allRetired.minGcHlcBefore()).isGreaterThanOrEqualTo(later.hlc());
+    }
+
+    @Test
+    public void lostRangeIsShardAppliedOnceItsEpochsAreRetired()
+    {
+        Range owned = IntKey.range(0, 100), lost = IntKey.range(100, 200);
+        Ranges both = Ranges.of(owned, lost);
+        RedundantBefore redundantBefore = RedundantBefore.merge(RedundantBefore.create(Ranges.of(owned), 1, Long.MAX_VALUE, syncId(1, 10), SHARD_APPLIED_ONLY),
+                                                                RedundantBefore.create(Ranges.of(lost), 1, 4, syncId(1, 10), SHARD_APPLIED_ONLY));
+        Assertions.assertThat(redundantBefore.onEpochRetired(both, 2)).isEqualTo(RedundantBefore.EMPTY);
+        Assertions.assertThat(redundantBefore.onEpochRetired(Ranges.of(owned), 3)).isEqualTo(RedundantBefore.EMPTY);
+
+        RedundantBefore retired = RedundantBefore.merge(redundantBefore, redundantBefore.onEpochRetired(both, 3));
+        Assertions.assertThat(retired.min(Ranges.of(lost), bounds -> bounds.maxBound(SHARD_APPLIED)).epoch()).isEqualTo(4);
+        Assertions.assertThat(retired.min(Ranges.of(owned), bounds -> bounds.maxBound(SHARD_APPLIED))).isEqualTo(syncId(1, 10));
+        Assertions.assertThat(retired.onEpochRetired(both, 5)).isEqualTo(RedundantBefore.EMPTY);
     }
 
     private static TxnId syncId(long epoch, long hlc)
