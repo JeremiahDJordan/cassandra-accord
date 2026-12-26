@@ -419,14 +419,17 @@ public abstract class CommandStores implements AsyncExecutorFactory
             return new PreviouslyOwned(epoch, newEpochs, newRanges);
         }
 
-        public boolean overlaps(long epoch, Unseekables<?> test)
+        /**
+         * Whether any of these keys or ranges were last owned in an epoch from {@code minEpoch} (inclusive) to {@code beforeEpoch} (exclusive)
+         */
+        public boolean overlaps(long minEpoch, long beforeEpoch, Unseekables<?> test)
         {
-            if (epoch > maxEpoch)
+            if (minEpoch > maxEpoch || minEpoch >= beforeEpoch)
                 return false;
 
-            for (int i = 0 ; i < epochs.length && epoch <= epochs[i] ; ++i)
+            for (int i = 0 ; i < epochs.length && minEpoch <= epochs[i] ; ++i)
             {
-                if (this.ranges[i].intersects(test))
+                if (epochs[i] < beforeEpoch && this.ranges[i].intersects(test))
                     return true;
             }
 
@@ -447,11 +450,17 @@ public abstract class CommandStores implements AsyncExecutorFactory
             return false;
         }
 
-        public Ranges regains(Ranges overlapping)
+        /**
+         * The part of these ranges that was owned before {@code beforeEpoch}, the epoch in which a command store has gained them
+         */
+        public Ranges regains(Ranges overlapping, long beforeEpoch)
         {
             Ranges regains = Ranges.EMPTY;
-            for (Ranges rs : this.ranges)
-                regains = regains.with(rs.slice(overlapping, Minimal));
+            for (int i = 0 ; i < epochs.length ; ++i)
+            {
+                if (epochs[i] < beforeEpoch)
+                    regains = regains.with(ranges[i].slice(overlapping, Minimal));
+            }
             return regains;
         }
 
@@ -976,7 +985,7 @@ public abstract class CommandStores implements AsyncExecutorFactory
             for (Ranges addRanges : shardDistributor.split(added))
             {
                 RangesForEpoch rangesForEpoch = new RangesForEpoch(epoch, addRanges);
-                ShardHolder shard = new ShardHolder(supplier.create(nextId++, rangesForEpoch), previouslyOwned.regains(addRanges));
+                ShardHolder shard = new ShardHolder(supplier.create(nextId++, rangesForEpoch), previouslyOwned.regains(addRanges, epoch));
                 shard.ranges = rangesForEpoch;
                 bootstrapUpdates.add(() -> EpochReady.all(epoch, shard.store.execute((ExecutionContext.Empty)() -> "Saving RangesForEpoch to journal for " + shard.store, safeStore -> {
                     safeStore.setRangesForEpoch(rangesForEpoch); // to persist it
@@ -1181,7 +1190,8 @@ public abstract class CommandStores implements AsyncExecutorFactory
         if (unseekables.isEmpty())
             return false;
 
-        return snapshot.previouslyOwned.overlaps(minEpoch, unseekables);
+        // the command store may have lost the ranges again since, which is no overlap
+        return snapshot.previouslyOwned.overlaps(minEpoch, shard.ranges.epochAtIndex(0), unseekables);
     }
 
     /**
@@ -1197,7 +1207,7 @@ public abstract class CommandStores implements AsyncExecutorFactory
         {
             RangesForEpoch rfe = e.getValue();
             Invariants.require(rfe != null);
-            ShardHolder shard = new ShardHolder(supplier.create(e.getKey(), rfe), rfe, update.previouslyOwned.regains(rfe.currentRanges()));
+            ShardHolder shard = new ShardHolder(supplier.create(e.getKey(), rfe), rfe, update.previouslyOwned.regains(rfe.all(), rfe.epochAtIndex(0)));
             maxId = Math.max(maxId, e.getKey());
             shards[i++] = shard;
         }
@@ -1218,7 +1228,7 @@ public abstract class CommandStores implements AsyncExecutorFactory
             int storeId = e.getKey();
             RangesForEpoch rfe = e.getValue();
             Invariants.require(rfe != null);
-            ShardHolder shard = new ShardHolder(current.byId(storeId), rfe, update.previouslyOwned.regains(rfe.all()));
+            ShardHolder shard = new ShardHolder(current.byId(storeId), rfe, update.previouslyOwned.regains(rfe.all(), rfe.epochAtIndex(0)));
             shard.store.loadRangesForEpoch(rfe); // load will initialise RedundantBefore if we've erased the journal state
             shards[storeId] = shard;
             maxId = Math.max(maxId, storeId);
