@@ -33,6 +33,7 @@ import accord.api.RoutingKey;
 import accord.impl.IntKey;
 import accord.local.RedundantStatus.SomeStatus;
 import accord.local.RedundantStatus.Property;
+import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.Routable;
 import accord.primitives.Timestamp;
@@ -47,11 +48,69 @@ import static accord.impl.IntKey.routing;
 import static accord.local.RedundantStatus.ONLY_LE_MASK;
 import static accord.local.RedundantStatus.UNREADY_MERGE_MASK;
 import static accord.local.RedundantStatus.Property.UNREADY;
+import static accord.local.RedundantStatus.SomeStatus.GC_BEFORE_AND_LOCALLY_DURABLE;
+import static accord.local.RedundantStatus.SomeStatus.LOCALLY_APPLIED_ONLY;
+import static accord.local.RedundantStatus.SomeStatus.SHARD_APPLIED_ONLY;
+import static accord.local.RedundantStatus.SomeStatus.UNREADY_ONLY;
 import static accord.local.RedundantStatus.selectOrCreate;
 import static accord.local.RedundantStatus.toAll;
+import static accord.primitives.Timestamp.Flag.SHARD_BOUND;
 
 public class RedundantBeforeTest
 {
+    @Test
+    public void retiredRangeIsLeftOutOfMinGcBefore()
+    {
+        Range owned = IntKey.range(0, 100), lost = IntKey.range(100, 200);
+        TxnId before = syncId(1, 10), after = syncId(2, 20), later = syncId(3, 30);
+        RedundantBefore notRetired = RedundantBefore.merge(RedundantBefore.create(Ranges.of(owned), 1, Long.MAX_VALUE, later, GC_BEFORE_AND_LOCALLY_DURABLE),
+                                                           RedundantBefore.create(Ranges.of(lost), 1, 2, before, GC_BEFORE_AND_LOCALLY_DURABLE));
+        notRetired = RedundantBefore.merge(notRetired, RedundantBefore.create(Ranges.of(lost), after, LOCALLY_APPLIED_ONLY));
+        Assertions.assertThat(notRetired.minGcBefore()).isEqualTo(before);
+        Assertions.assertThat(notRetired.minGcHlcBefore()).isEqualTo(before.hlc());
+
+        RedundantBefore retired = RedundantBefore.merge(notRetired, RedundantBefore.create(Ranges.of(lost), after, SHARD_APPLIED_ONLY));
+        Assertions.assertThat(retired.minGcBefore()).isEqualTo(later);
+        Assertions.assertThat(retired.minGcHlcBefore()).isEqualTo(later.hlc());
+    }
+
+    @Test
+    public void rangeLostWhileBootstrappingCountsForMinGcBefore()
+    {
+        Range owned = IntKey.range(0, 100), lost = IntKey.range(100, 200);
+        TxnId before = syncId(1, 10), after = syncId(2, 20), readyAt = syncId(2, 25), later = syncId(3, 30);
+        RedundantBefore redundantBefore = RedundantBefore.merge(RedundantBefore.create(Ranges.of(owned), 1, Long.MAX_VALUE, later, GC_BEFORE_AND_LOCALLY_DURABLE),
+                                                                RedundantBefore.create(Ranges.of(lost), 1, 2, before, GC_BEFORE_AND_LOCALLY_DURABLE));
+        redundantBefore = RedundantBefore.merge(redundantBefore, RedundantBefore.create(Ranges.of(lost), readyAt, UNREADY_ONLY));
+        redundantBefore = RedundantBefore.merge(redundantBefore, RedundantBefore.create(Ranges.of(lost), after, LOCALLY_APPLIED_ONLY));
+        redundantBefore = RedundantBefore.merge(redundantBefore, RedundantBefore.create(Ranges.of(lost), after, SHARD_APPLIED_ONLY));
+        Assertions.assertThat(redundantBefore.minGcBefore()).isEqualTo(before);
+        Assertions.assertThat(redundantBefore.minGcHlcBefore()).isEqualTo(before.hlc());
+        Assertions.assertThat(redundantBefore.removeRetired(Ranges.of(owned, lost))).isEqualTo(Ranges.of(owned, lost));
+    }
+
+    @Test
+    public void minGcBeforeDoesNotGoDownOnceAllRangesAreRetired()
+    {
+        Range lostFirst = IntKey.range(100, 200), lostLast = IntKey.range(0, 100);
+        TxnId before = syncId(1, 10), later = syncId(2, 30), last = syncId(3, 40);
+        RedundantBefore oneRetired = RedundantBefore.merge(RedundantBefore.create(Ranges.of(lostLast), 1, 3, later, GC_BEFORE_AND_LOCALLY_DURABLE),
+                                                           RedundantBefore.create(Ranges.of(lostFirst), 1, 2, before, GC_BEFORE_AND_LOCALLY_DURABLE));
+        oneRetired = RedundantBefore.merge(oneRetired, RedundantBefore.create(Ranges.of(lostFirst), syncId(2, 20), LOCALLY_APPLIED_ONLY));
+        oneRetired = RedundantBefore.merge(oneRetired, RedundantBefore.create(Ranges.of(lostFirst), syncId(2, 20), SHARD_APPLIED_ONLY));
+        Assertions.assertThat(oneRetired.minGcBefore()).isEqualTo(later);
+
+        RedundantBefore allRetired = RedundantBefore.merge(oneRetired, RedundantBefore.create(Ranges.of(lostLast), last, LOCALLY_APPLIED_ONLY));
+        allRetired = RedundantBefore.merge(allRetired, RedundantBefore.create(Ranges.of(lostLast), last, SHARD_APPLIED_ONLY));
+        Assertions.assertThat(allRetired.minGcBefore()).isGreaterThanOrEqualTo(later);
+        Assertions.assertThat(allRetired.minGcHlcBefore()).isGreaterThanOrEqualTo(later.hlc());
+    }
+
+    private static TxnId syncId(long epoch, long hlc)
+    {
+        return new TxnId(epoch, hlc, 0, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, new Node.Id(1)).addFlag(SHARD_BOUND);
+    }
+
     @Test
     public void test()
     {
