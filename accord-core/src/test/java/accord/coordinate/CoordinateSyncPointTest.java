@@ -18,6 +18,8 @@
 
 package accord.coordinate;
 
+import com.google.common.base.Predicates;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import accord.Utils;
@@ -28,7 +30,9 @@ import accord.impl.IntKey;
 import accord.impl.TestAgent;
 import accord.impl.mock.MockCluster;
 import accord.local.CommandStore;
+import accord.local.ExecutionContext;
 import accord.local.Node;
+import accord.local.RedundantBefore;
 import accord.messages.Accept;
 import accord.messages.Apply;
 import accord.messages.Callback;
@@ -36,9 +40,12 @@ import accord.messages.Commit;
 import accord.messages.PreAccept;
 import accord.messages.ReadData;
 import accord.messages.Request;
+import accord.messages.SetShardDurable;
 import accord.messages.WaitUntilApplied;
+import accord.primitives.MinimalSyncPoint;
 import accord.primitives.PartialDeps;
 import accord.primitives.Range;
+import accord.primitives.RangeRoute;
 import accord.primitives.Ranges;
 import accord.primitives.Routable;
 import accord.primitives.Txn;
@@ -53,6 +60,10 @@ import org.mockito.Mockito;
 import org.mockito.invocation.InvocationOnMock;
 
 import static accord.coordinate.CoordinationAdapter.Adapters.exclusiveSyncPoint;
+import static accord.local.RedundantStatus.Property.SHARD_APPLIED;
+import static accord.local.RedundantStatus.SomeStatus.LOCALLY_APPLIED_ONLY;
+import static accord.local.RedundantStatus.SomeStatus.SHARD_APPLIED_ONLY;
+import static accord.primitives.Status.Durability.HasOutcome.Universal;
 
 class CoordinateSyncPointTest
 {
@@ -97,6 +108,63 @@ class CoordinateSyncPointTest
 
         n1.topology().onEpochClosed(Ranges.single(removed), t2.epoch());
         awaitApplied(n1, removed);
+    }
+
+    @Test
+    void earlierOwnerLearnsShardDurability() throws Throwable
+    {
+        Node.Id n3 = new Node.Id(3), n4 = new Node.Id(4);
+        Range range = IntKey.range(100, 200);
+        Ranges ranges = Ranges.single(range);
+        Topology t1 = new Topology(1, Utils.shard(range, new SortedArrayList<>(new Node.Id[] { N1, N2, n3 })));
+        Topology t2 = new Topology(2, Utils.shard(range, new SortedArrayList<>(new Node.Id[] { N1, n3, n4 })));
+        try (MockCluster cluster = MockCluster.builder().nodes(4).topology(t1).build())
+        {
+            cluster.nodes(1, 2, 3, 4).forEach(node -> node.topology().reportTopology(t2));
+
+            Node node1 = cluster.get(1), node2 = cluster.get(2);
+            TxnId syncId = new TxnId(2, node1.now(), 0, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            RangeRoute route = (RangeRoute) node1.computeRoute(syncId, ranges);
+            node1.send(N2, new SetShardDurable(new MinimalSyncPoint(syncId, syncId, route), Universal), null);
+
+            Utils.spinUntilSuccess(() -> {
+                for (CommandStore store : node2.commandStores().all())
+                    Assertions.assertTrue(store.unsafeGetRedundantBefore().min(ranges, bounds -> bounds.maxBound(SHARD_APPLIED)).compareTo(syncId) >= 0);
+            });
+        }
+    }
+
+    @Test
+    void retiredRangeIgnoresShardDurability() throws Throwable
+    {
+        Node.Id n3 = new Node.Id(3), n4 = new Node.Id(4);
+        Range kept = IntKey.range(0, 4), lost = IntKey.range(4, 8);
+        SortedArrayList<Node.Id> before = new SortedArrayList<>(new Node.Id[] { N1, N2, n3 }), after = new SortedArrayList<>(new Node.Id[] { N1, n3, n4 });
+        Topology t1 = new Topology(1, Utils.shard(IntKey.range(0, 100), before));
+        Topology t2 = new Topology(2, Utils.shard(kept, before), Utils.shard(lost, after), Utils.shard(IntKey.range(8, 100), before));
+        try (MockCluster cluster = MockCluster.builder().nodes(4).topology(t1).build())
+        {
+            Node node1 = cluster.get(1), node2 = cluster.get(2);
+            TxnId retiredBy = new TxnId(2, node1.now(), 0, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            TxnId later = new TxnId(2, retiredBy.hlc() + 1, 0, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            // node 2 mustn't hear of other sync points
+            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), Predicates.alwaysTrue(), message -> message instanceof SetShardDurable && !((SetShardDurable) message).syncPoint.syncId.equals(later));
+            cluster.nodes(1, 2, 3, 4).forEach(node -> node.topology().reportTopology(t2));
+
+            // the store that owned the lost range also has a part of the others
+            CommandStore store = node2.commandStores().unsafeForKey(IntKey.routing(1));
+            Utils.spinUntilSuccess(() -> Assertions.assertTrue(store.unsafeGetRedundantBefore().removeLostOrStale(Ranges.of(lost)).isEmpty()));
+            AsyncChainUtils.getUninterruptibly(store.chain((ExecutionContext.Empty) () -> "Test", safeStore -> {
+                safeStore.upsertRedundantBefore(RedundantBefore.create(Ranges.of(lost), retiredBy, LOCALLY_APPLIED_ONLY));
+                safeStore.upsertRedundantBefore(RedundantBefore.create(Ranges.of(lost), retiredBy, SHARD_APPLIED_ONLY));
+                return null;
+            }));
+
+            RangeRoute route = (RangeRoute) node1.computeRoute(later, Ranges.of(kept, lost));
+            node1.send(N2, new SetShardDurable(new MinimalSyncPoint(later, later, route), Universal), null);
+            Utils.spinUntilSuccess(() -> Assertions.assertTrue(store.unsafeGetRedundantBefore().min(Ranges.of(kept), bounds -> bounds.maxBound(SHARD_APPLIED)).compareTo(later) >= 0));
+            Assertions.assertEquals(retiredBy, store.unsafeGetRedundantBefore().max(Ranges.of(lost), bounds -> bounds.maxBound(SHARD_APPLIED)));
+        }
     }
 
     private static TxnId awaitApplied(Node node, Range removed)

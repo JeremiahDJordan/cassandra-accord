@@ -873,7 +873,11 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
             return;
 
         SomeStatus status = durability.isUniversal() ? SHARD_APPLIED_ONLY : QUORUM_APPLIED_ONLY;
-        final Ranges slicedRanges = durableRanges.slice(safeStore.ranges().allUntil(globalSyncId.epoch()), Minimal);
+        // a range we have lost has nothing left to learn once it is retired
+        final Ranges slicedRanges = safeStore.redundantBefore().removeRetired(durableRanges.slice(safeStore.ranges().allUntil(globalSyncId.epoch()), Minimal));
+        if (slicedRanges.isEmpty())
+            return;
+
         TxnId locallyRedundantBefore = safeStore.redundantBefore().min(slicedRanges, Bounds::maxLocallyAppliedBefore);
         RedundantBefore addNow = RedundantBefore.create(slicedRanges, globalSyncId, status);
         safeStore.upsertRedundantBefore(addNow);
