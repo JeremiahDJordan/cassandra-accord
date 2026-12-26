@@ -24,6 +24,9 @@ import accord.local.Command;
 import accord.local.Node;
 import accord.local.SafeCommand;
 import accord.local.StoreParticipants;
+import accord.messages.Await;
+import accord.messages.CheckStatus;
+import accord.messages.Commit;
 import accord.messages.Message;
 import accord.messages.PreAccept;
 import accord.messages.Request;
@@ -37,15 +40,21 @@ import com.google.common.base.Predicates;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.LongFunction;
+import java.util.function.Predicate;
 
 import static accord.Utils.*;
+import static accord.api.ProgressLog.BlockedUntil.HasDecidedExecuteAt;
 import static accord.impl.IntKey.keys;
 import static accord.impl.IntKey.range;
 import static accord.primitives.Routable.Domain.Key;
+import static accord.primitives.Routables.Slice.Minimal;
 import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
 import static accord.primitives.Txn.Kind.Write;
 
@@ -314,5 +323,70 @@ public class TopologyChangeTest
                 })));
             }
         }
+    }
+
+    /**
+     * As above, but the invalidation gets lost, and the others don't know the outcome any more. The replica doesn't need it once
+     * it has applied a sync point of the epoch in which it has lost the range.
+     */
+    @Test
+    void earlierOwnerForgetsUndecided() throws Throwable
+    {
+        Range kept = range(0, 100), range = range(100, 200);
+        Ranges ranges = Ranges.single(range);
+        Topology topology1 = topology(1, shard(kept, idList(1, 2, 3), idSet(1, 2, 3)), shard(range, idList(1, 2, 3), idSet(1, 2, 3)));
+        Topology topology2 = topology(2, shard(kept, idList(1, 2, 3), idSet(1, 2, 3)), shard(range, idList(1, 3, 4), idSet(1, 3, 4)));
+        try (MockCluster cluster = MockCluster.builder()
+                .nodes(4)
+                .topology(topology1)
+                .build())
+        {
+            Predicate<Message> notPreAccept = message -> !(message instanceof PreAccept) && message instanceof Request;
+            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), Predicates.alwaysTrue(), notPreAccept);
+            cluster.nodes(1, 2, 3, 4).forEach(node -> node.topology().reportTopology(topology2));
+
+            Node node1 = cluster.get(1), node2 = cluster.get(2);
+            TxnId txnId = new TxnId(2, node1.now(), 0, ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            TxnId laterTxnId = new TxnId(2, txnId.hlc() + 1000, 0, ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            Assertions.assertThrows(ExecutionException.class, () -> getUninterruptibly(CoordinateSyncPoint.exclusive(node1, laterTxnId, ranges)));
+
+            cluster.networkFilter.clear();
+            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), id(2)::equals, message -> message instanceof Commit.Invalidate && ((Commit.Invalidate) message).txnId.equals(txnId));
+            Assertions.assertThrows(ExecutionException.class, () -> getUninterruptibly(CoordinateSyncPoint.exclusive(node1, txnId, ranges)));
+            Assertions.assertEquals(SaveStatus.PreAccepted, saveStatus(node2, txnId, ranges));
+
+            // node 2 isn't asked, so that the sync point doesn't depend on the undecided one
+            TxnId syncId = new TxnId(2, txnId.hlc() + 2000, 0, ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), id(2)::equals, message -> message instanceof PreAccept && ((PreAccept) message).txnId.equals(syncId));
+            SyncPoint syncPoint = getUninterruptibly(CoordinateSyncPoint.exclusive(node1, syncId, ranges));
+            ExecuteSyncPoint.coordinate(node1, syncPoint, 1);
+            spinUntilSuccess(() -> Assertions.assertTrue(saveStatus(node2, syncId, ranges).hasBeen(Status.Applied)));
+
+            // node 2 only knows this one as a dependency on the lost range, but it is also for the one that node 2 still owns
+            TxnId unknownId = new TxnId(2, txnId.hlc() + 1500, 0, ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            cluster.networkFilter.addFilter(id(2)::equals, Predicates.alwaysTrue(), message -> message instanceof CheckStatus || message instanceof Await);
+            for (TxnId waitingOn : List.of(txnId, unknownId))
+            {
+                getUninterruptibly(node2.commandStores().forEach("Test", waitingOn, ranges, 1, 2, safeStore -> {
+                    Ranges local = ranges.slice(safeStore.ranges().all(), Minimal);
+                    SafeCommand safeCommand = safeStore.get(waitingOn, StoreParticipants.notAccept(safeStore, local, waitingOn));
+                    safeStore.progressLog().waiting(HasDecidedExecuteAt, safeStore, safeCommand, null, local, null);
+                }));
+            }
+            spinUntilSuccess(() -> Assertions.assertEquals(SaveStatus.Vestigial, saveStatus(node2, txnId, ranges)));
+            Thread.sleep(2000);
+            Assertions.assertEquals(SaveStatus.NotDefined, saveStatus(node2, unknownId, ranges));
+        }
+    }
+
+    private static SaveStatus saveStatus(Node node, TxnId txnId, Ranges ranges) throws ExecutionException
+    {
+        Set<SaveStatus> result = ConcurrentHashMap.newKeySet();
+        getUninterruptibly(node.commandStores().forEach("Test", txnId, ranges, 1, 2, safeStore -> {
+            SafeCommand safeCommand = safeStore.ifInitialised(txnId);
+            result.add(safeCommand == null ? SaveStatus.Uninitialised : safeCommand.current().saveStatus());
+        }));
+        Assertions.assertEquals(1, result.size(), result::toString);
+        return result.iterator().next();
     }
 }
