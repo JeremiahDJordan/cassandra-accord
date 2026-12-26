@@ -346,7 +346,8 @@ public class Node implements NodeCommandStoreService, UncaughtExceptionListener.
 
     public AsyncResult<?> markDurable(DurableBefore addDurableBefore)
     {
-        return withEpochExact(addDurableBefore.maxEpoch(), (AsyncExecutor)null, () -> persistDurableBefore.save(addDurableBefore).chain())
+        // the epoch may be retired already, but what is durable stays so
+        return withEpochAtLeast(addDurableBefore.maxEpoch(), (AsyncExecutor)null, () -> persistDurableBefore.save(addDurableBefore).chain())
                .beginAsResult();
     }
 
