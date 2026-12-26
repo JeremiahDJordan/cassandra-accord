@@ -127,6 +127,15 @@ public abstract class MapReduceCommandStores<P extends Participants<?>, O> imple
         return refuses.max == ALL;
     }
 
+    /**
+     * Whether we can reduce the results of command stores that own the same keys in different epochs, which is the case if
+     * the node has lost and regained them. Otherwise, the request fails while its epochs include both stores.
+     */
+    protected boolean permitsOverlaps()
+    {
+        return false;
+    }
+
     protected O refuseInternal(SafeCommandStore safeStore)
     {
         throw new LogFaultException(toString());

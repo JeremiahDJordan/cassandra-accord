@@ -76,7 +76,6 @@ import org.agrona.collections.Hashing;
 import org.agrona.collections.Int2IntHashMap;
 import org.agrona.collections.Int2ObjectHashMap;
 
-import static accord.primitives.AbstractRanges.UnionMode.MERGE_ADJACENT;
 import static accord.local.BootstrapReason.GAIN_OWNERSHIP;
 import static accord.topology.EpochReady.done;
 import static accord.api.DataStore.FetchKind.Sync;
@@ -433,14 +432,29 @@ public abstract class CommandStores implements AsyncExecutorFactory
             return false;
         }
 
-        private boolean overlapsDeletedCommandStore(Ranges shardRanges, long epoch, Unseekables<?> test)
+        /**
+         * Whether a command store that owned any of these keys or ranges since {@code epoch} is gone. A command store that
+         * has regained them doesn't know what the deleted one did.
+         */
+        private boolean overlapsDeletedCommandStore(ShardHolder[] shards, long epoch, Unseekables<?> test)
         {
             if (epoch > maxEpoch)
                 return false;
 
             for (int i = 0 ; i < epochs.length && epoch <= epochs[i] ; ++i)
             {
-                if (this.ranges[i].intersects(test) && !shardRanges.containsAll(this.ranges[i].overlapping(test)))
+                if (!this.ranges[i].intersects(test))
+                    continue;
+
+                // these are whole ranges, and we may only be asked about a part that still has its command store
+                Ranges missing = this.ranges[i].overlapping(test);
+                for (int j = 0 ; j < shards.length && missing.intersects(test) ; ++j)
+                {
+                    Ranges owned = shards[j].ranges.allAt(epochs[i]);
+                    if (owned.intersects(missing))
+                        missing = missing.without(owned);
+                }
+                if (missing.intersects(test))
                     return true;
             }
 
@@ -748,7 +762,6 @@ public abstract class CommandStores implements AsyncExecutorFactory
         final Int2IntHashMap byId;
         private final int[] indexForRange;
         final SearchableRangeList lookupByRange;
-        final Ranges shardRanges;
 
         public Snapshot(ShardHolder[] shards, Topology local, Topology global, PreviouslyOwned previouslyOwned)
         {
@@ -758,7 +771,6 @@ public abstract class CommandStores implements AsyncExecutorFactory
             this.byId = new Int2IntHashMap(shards.length, Hashing.DEFAULT_LOAD_FACTOR, -1);
             int count = 0;
             int prevId = -1;
-            Ranges shardRanges = Ranges.EMPTY;
             for (int i = 0 ; i < shards.length ; ++i)
             {
                 ShardHolder shard = shards[i];
@@ -767,9 +779,7 @@ public abstract class CommandStores implements AsyncExecutorFactory
                 byId.put(id, i);
                 count += shard.ranges.all().size();
                 prevId = id;
-                shardRanges = shardRanges.union(MERGE_ADJACENT, shard.ranges.all());
             }
-            this.shardRanges = shardRanges;
             class RangeAndIndex
             {
                 final Range range;
@@ -1140,7 +1150,7 @@ public abstract class CommandStores implements AsyncExecutorFactory
 
             // TODO (required): audit no epoch restriction cases to ensure they are robust to overlaps
             //     also figure out how to encode this semantic in the caller
-            if (minEpoch > 0 && unsafelyTouchesRegainedRanges(snapshot, shard, mapReduceConsume.scope, minEpoch))
+            if (minEpoch > 0 && !mapReduceConsume.permitsOverlaps() && unsafelyTouchesRegainedRanges(snapshot, shard, mapReduceConsume.scope, minEpoch))
                 return AsyncChains.failure(new OverlappingCommandStoresException());
 
             AsyncChain<O> next = mapReduceConsume.applyAsync(ranges, shard.store);
@@ -1148,7 +1158,7 @@ public abstract class CommandStores implements AsyncExecutorFactory
                 chain = chain != null ? AsyncChains.reduce(chain, next, mapReduceConsume) : next;
         }
 
-        if (minEpoch > 0 && snapshot.previouslyOwned.overlapsDeletedCommandStore(snapshot.shardRanges, minEpoch, mapReduceConsume.scope))
+        if (minEpoch > 0 && snapshot.previouslyOwned.overlapsDeletedCommandStore(snapshot.shards, minEpoch, mapReduceConsume.scope))
             return AsyncChains.failure(new DeletedCommandStoresException());
 
         return chain == null ? AsyncChains.success(null) : chain;
