@@ -18,6 +18,7 @@
 
 package accord.coordinate;
 
+import com.google.common.base.Predicates;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -126,6 +127,32 @@ class CoordinateSyncPointTest
                 for (CommandStore store : node2.commandStores().all())
                     Assertions.assertTrue(store.unsafeGetRedundantBefore().min(ranges, bounds -> bounds.maxBound(SHARD_APPLIED)).compareTo(syncId) >= 0);
             });
+        }
+    }
+
+    @Test
+    void earlierOwnerLearnsShardDurabilityFromRetiredEpoch() throws Throwable
+    {
+        Node.Id n3 = new Node.Id(3), n4 = new Node.Id(4);
+        Range lost = IntKey.range(4, 8);
+        SortedArrayList<Node.Id> before = new SortedArrayList<>(new Node.Id[] { N1, N2, n3 }), after = new SortedArrayList<>(new Node.Id[] { N1, n3, n4 });
+        Topology t1 = new Topology(1, Utils.shard(IntKey.range(0, 100), before));
+        Topology t2 = new Topology(2, Utils.shard(IntKey.range(0, 4), before), Utils.shard(lost, after), Utils.shard(IntKey.range(8, 100), before));
+        try (MockCluster cluster = MockCluster.builder().nodes(4).topology(t1).build())
+        {
+            // node 2 mustn't hear of it from a sync point, also not from its own
+            Node node2 = cluster.get(2);
+            node2.durability().stop();
+            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), Predicates.alwaysTrue(), message -> message instanceof SetShardDurable);
+            cluster.nodes(1, 2, 3, 4).forEach(node -> node.topology().reportTopology(t2));
+
+            // the store that owned the lost range also has a part of the others
+            CommandStore store = node2.commandStores().unsafeForKey(IntKey.routing(1));
+            Utils.spinUntilSuccess(() -> Assertions.assertTrue(store.unsafeGetRedundantBefore().removeLostOrStale(Ranges.of(lost)).isEmpty()));
+            Assertions.assertEquals(TxnId.NONE, store.unsafeGetRedundantBefore().min(Ranges.of(lost), bounds -> bounds.maxBound(SHARD_APPLIED)));
+
+            node2.topology().onEpochRetired(t1.ranges(), 1);
+            Utils.spinUntilSuccess(() -> Assertions.assertEquals(2, store.unsafeGetRedundantBefore().min(Ranges.of(lost), bounds -> bounds.maxBound(SHARD_APPLIED)).epoch()));
         }
     }
 

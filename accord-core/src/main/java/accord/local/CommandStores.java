@@ -1259,6 +1259,22 @@ public abstract class CommandStores implements AsyncExecutorFactory
         shuttingDown = true;
     }
 
+    /**
+     * All replicas have applied what a store needs for a range it has lost by then, also if the store missed the last SetShardDurable
+     */
+    public void onEpochRetired(Ranges ranges, long epoch)
+    {
+        for (ShardHolder shard : current.shards)
+        {
+            if (!shard.store.unsafeGetRedundantBefore().onEpochRetired(ranges, epoch).isEmpty())
+            {
+                shard.store.execute((ExecutionContext.Empty) () -> "Epoch Retired", safeStore -> {
+                    safeStore.upsertRedundantBefore(safeStore.redundantBefore().onEpochRetired(ranges, epoch));
+                }, shard.store.agent());
+            }
+        }
+    }
+
     public synchronized void removeCommandStoresBefore(long beforeEpoch)
     {
         List<ShardHolder> keep = new ArrayList<>(current.shards.length);

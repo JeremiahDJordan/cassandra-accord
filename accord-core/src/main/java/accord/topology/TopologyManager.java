@@ -174,6 +174,7 @@ public class TopologyManager
     private void onEpochRetired(Ranges ranges, long epoch, @Nullable TxnId txnId)
     {
         long removeCommandStoresBefore = 0;
+        Ranges newlyRetired;
         Topology topology = null;
         synchronized (this)
         {
@@ -197,7 +198,7 @@ public class TopologyManager
 
             if (epoch > active.currentEpoch)
                 ranges = pending.retired(ranges, epoch);
-            ranges = active.retired(ranges, epoch);
+            newlyRetired = active.retired(ranges, epoch);
             ActiveEpochs truncated = active.maybeTruncate();
             if (truncated != active)
             {
@@ -205,11 +206,12 @@ public class TopologyManager
                 removeCommandStoresBefore = truncated.minEpoch();
             }
         }
-        if (!ranges.isEmpty())
+        if (!newlyRetired.isEmpty())
         {
             for (TopologyListener listener : listeners)
-                listener.onEpochRetired(ranges, epoch, topology);
+                listener.onEpochRetired(newlyRetired, epoch, topology);
         }
+        node.commandStores().onEpochRetired(ranges, epoch);
         if (removeCommandStoresBefore > 0)
             node.commandStores().removeCommandStoresBefore(removeCommandStoresBefore);
     }
