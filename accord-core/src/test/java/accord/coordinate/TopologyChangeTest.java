@@ -24,6 +24,9 @@ import accord.local.Command;
 import accord.local.Node;
 import accord.local.SafeCommand;
 import accord.local.StoreParticipants;
+import accord.messages.Await;
+import accord.messages.CheckStatus;
+import accord.messages.Commit;
 import accord.messages.Message;
 import accord.messages.PreAccept;
 import accord.messages.Request;
@@ -37,15 +40,20 @@ import com.google.common.base.Predicates;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.LongFunction;
 
 import static accord.Utils.*;
+import static accord.api.ProgressLog.BlockedUntil.HasDecidedExecuteAt;
 import static accord.impl.IntKey.keys;
 import static accord.impl.IntKey.range;
 import static accord.primitives.Routable.Domain.Key;
+import static accord.primitives.Routables.Slice.Minimal;
 import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
 import static accord.primitives.Txn.Kind.Write;
 
@@ -314,5 +322,69 @@ public class TopologyChangeTest
                 })));
             }
         }
+    }
+
+    /**
+     * As above, but the invalidation gets lost, and the others don't know the outcome any more. The replica doesn't need it once
+     * it has applied a sync point of the epoch in which it has lost the range.
+     */
+    @Test
+    void earlierOwnerForgetsUndecided() throws Throwable
+    {
+        Range kept = range(0, 100), lost = range(100, 200), neverOwned = range(200, 300);
+        Ranges ranges = Ranges.of(lost, neverOwned);
+        // without a new owner, as its bootstrap would ask node 2 for dependencies
+        Topology topology1 = topology(1, shard(kept, idList(1, 2, 3), idSet(1, 2, 3)), shard(lost, idList(1, 2, 3), idSet(1, 2, 3)), shard(neverOwned, idList(1, 3), idSet(1, 3)));
+        Topology topology2 = topology(2, shard(kept, idList(1, 2, 3), idSet(1, 2, 3)), shard(lost, idList(1, 3), idSet(1, 3)), shard(neverOwned, idList(1, 3), idSet(1, 3)));
+        try (MockCluster cluster = MockCluster.builder()
+                .nodes(3)
+                .topology(topology1)
+                .build())
+        {
+            cluster.nodes(1, 2, 3).forEach(node -> node.durability().stop());
+            cluster.nodes(1, 2, 3).forEach(node -> node.topology().reportTopology(topology2));
+
+            // only node 2 hears of this one, but not that it is invalidated
+            Node node1 = cluster.get(1), node2 = cluster.get(2);
+            TxnId txnId = new TxnId(2, node1.now(), 0, ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), id(3)::equals, message -> message instanceof PreAccept && ((PreAccept) message).txnId.equals(txnId));
+            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), id(2)::equals, message -> message instanceof Commit.Invalidate && ((Commit.Invalidate) message).txnId.equals(txnId));
+            Assertions.assertThrows(ExecutionException.class, () -> getUninterruptibly(CoordinateSyncPoint.exclusive(node1, txnId, ranges)));
+            Assertions.assertEquals(SaveStatus.PreAccepted, saveStatus(node2, txnId, ranges));
+            cluster.networkFilter.addFilter(id(2)::equals, Predicates.alwaysTrue(), message -> message instanceof CheckStatus || message instanceof Await);
+
+            FullRangeRoute route = (FullRangeRoute) node1.computeRoute(txnId, ranges);
+            TxnId dependentId = new TxnId(2, txnId.hlc() + 2000, 0, ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            Deps dependencies = new Deps(KeyDeps.NONE, RangeDeps.of(Map.of(txnId, Ranges.of(lost))));
+            ExecuteSyncPoint.coordinate(node1, SyncPoint.SerializationSupport.construct(dependentId, dependentId, route, dependencies), 1);
+            spinUntilSuccess(() -> Assertions.assertEquals(SaveStatus.PreApplied, saveStatus(node2, dependentId, ranges)));
+
+            // as if node 2 hadn't been asked for this one, so that it doesn't depend on the undecided one
+            TxnId syncId = new TxnId(2, txnId.hlc() + 1000, 0, ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            ExecuteSyncPoint.coordinate(node1, SyncPoint.SerializationSupport.construct(syncId, syncId, route, Deps.NONE), 1);
+            spinUntilSuccess(() -> Assertions.assertTrue(saveStatus(node2, dependentId, ranges).hasBeen(Status.Applied)));
+            spinUntilSuccess(() -> Assertions.assertEquals(SaveStatus.Vestigial, saveStatus(node2, txnId, ranges)));
+
+            // node 2 only knows this one as a dependency on the lost range, but it is also for the one that node 2 still owns
+            TxnId unknownId = new TxnId(2, txnId.hlc() + 1500, 0, ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
+            getUninterruptibly(node2.commandStores().forEach("Test", unknownId, ranges, 1, 2, safeStore -> {
+                Ranges local = ranges.slice(safeStore.ranges().all(), Minimal);
+                SafeCommand safeCommand = safeStore.get(unknownId, StoreParticipants.notAccept(safeStore, local, unknownId));
+                safeStore.progressLog().waiting(HasDecidedExecuteAt, safeStore, safeCommand, null, local, null);
+            }));
+            Thread.sleep(2000);
+            Assertions.assertEquals(SaveStatus.NotDefined, saveStatus(node2, unknownId, ranges));
+        }
+    }
+
+    private static SaveStatus saveStatus(Node node, TxnId txnId, Ranges ranges) throws ExecutionException
+    {
+        Set<SaveStatus> result = ConcurrentHashMap.newKeySet();
+        getUninterruptibly(node.commandStores().forEach("Test", txnId, ranges, 1, 2, safeStore -> {
+            SafeCommand safeCommand = safeStore.ifInitialised(txnId);
+            result.add(safeCommand == null ? SaveStatus.Uninitialised : safeCommand.current().saveStatus());
+        }));
+        Assertions.assertEquals(1, result.size(), result::toString);
+        return result.iterator().next();
     }
 }
