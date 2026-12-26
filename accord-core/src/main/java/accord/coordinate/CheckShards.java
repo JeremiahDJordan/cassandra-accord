@@ -86,6 +86,12 @@ public abstract class CheckShards<R, U extends Participants<?>> extends ReadCoor
         node.send(id, new CheckStatus(txnId, unseekables, sourceEpoch, includeInfo, bumpBallot), executor, this, tracing);
     }
 
+    @Override
+    protected boolean needsData()
+    {
+        return false;
+    }
+
     protected boolean isSufficient(Id from, CheckStatusOk ok) { return isSufficient(ok); }
     protected abstract boolean isSufficient(CheckStatusOk ok);
 
