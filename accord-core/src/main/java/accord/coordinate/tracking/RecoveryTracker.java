@@ -23,6 +23,7 @@ import javax.annotation.Nullable;
 import accord.coordinate.Recover.InferredFastPath;
 import accord.coordinate.tracking.QuorumTracker.AbstractQuorumShardTracker;
 import accord.local.Node;
+import accord.primitives.Deps;
 import accord.primitives.Participants;
 import accord.primitives.TxnId;
 import accord.topology.Shard;
@@ -71,8 +72,9 @@ public class RecoveryTracker extends AbstractTracker<RecoveryTracker.RecoverySha
         public boolean fastPathReliesOnUnwitnessedCoordinatorVote(TxnId recoverId, @Nullable Participants<?> selfCoordVotes)
         {
             int mustContainCoord = shard.fastQuorumSize(recoverId) + fastPathRejects + (selfCoordVotes == null || selfCoordVotes.intersects(shard.range) ? 0 : 1);
-            Invariants.require(mustContainCoord <= shard.nodes.size());
-            return mustContainCoord == shard.nodes.size();
+            // only nodes in the electorate vote or reject
+            Invariants.require(mustContainCoord <= shard.fastPathElectorateSize);
+            return mustContainCoord == shard.fastPathElectorateSize;
         }
     }
 
@@ -93,7 +95,10 @@ public class RecoveryTracker extends AbstractTracker<RecoveryTracker.RecoverySha
         return recordResponse(this, from, RecoveryShardTracker::onFailure, from);
     }
 
-    public InferredFastPath inferFastPathDecision(TxnId txnId, @Nullable Participants<?> extraSelfVotes, @Nullable Participants<?> extraRejects)
+    /**
+     * @param extraRejects later transactions that their coordinators, which haven't answered, voted for without a dependency on txnId
+     */
+    public InferredFastPath inferFastPathDecision(TxnId txnId, Participants<?> scope, @Nullable Participants<?> extraSelfVotes, Deps extraRejects)
     {
         // a fast path decision must have recorded itself to a fast quorum in an earlier epoch
         // but the fast path votes may be taken from the proposal epoch only.
@@ -112,7 +117,7 @@ public class RecoveryTracker extends AbstractTracker<RecoveryTracker.RecoverySha
                 extraAccept += delta;
                 extraReject += (1 - delta);
             }
-            if (extraRejects != null && extraRejects.intersects(shardTracker.shard.range))
+            if (hasRejectInElectorate(shardTracker.shard, scope, extraRejects))
                 extraReject++;
             if (shardTracker.shard.rejectsFastPath(txnId, shardTracker.fastPathRejects + extraReject))
                 return Reject;
@@ -120,5 +125,14 @@ public class RecoveryTracker extends AbstractTracker<RecoveryTracker.RecoverySha
                 accept = false;
         }
         return accept ? Accept : Unknown;
+    }
+
+    /**
+     * The coordinator of a transaction of a later epoch may have had no vote in ours, and then hasn't rejected anything
+     */
+    private static boolean hasRejectInElectorate(Shard shard, Participants<?> scope, Deps rejects)
+    {
+        return !rejects.isEmpty()
+               && rejects.intersecting(scope, id -> shard.contains(id.node) && shard.isInFastPath(id.node)).intersects(shard.range);
     }
 }

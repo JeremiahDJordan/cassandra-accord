@@ -437,14 +437,14 @@ public class Recover extends AbstractCoordination<FullRoute<?>, Outcome, Recover
 
         boolean coordinatorInRecoveryQuorum = oks.get(txnId.node) != null;
         Participants<?> extraCoordVotes = extraCoordinatorVotes(txnId, coordinatorInRecoveryQuorum, okList);
-        Participants<?> extraRejects = Deps.merge(okList, okList.size(), List::get, ok -> ok.supersedingCoordRejects)
-                                           .intersecting(scope, id -> !oks.containsKey(id.node));
+        Deps extraRejects = Deps.merge(okList, okList.size(), List::get, ok -> ok.supersedingCoordRejects)
+                                .with(id -> !oks.containsKey(id.node));
         InferredFastPath fastPath;
         if (txnId.hasPrivilegedCoordinator() && coordinatorInRecoveryQuorum) fastPath = Reject;
         else if (txnId.isSyncPoint()) fastPath = Reject;
         else fastPath = merge(
                 supersedingRejects(okList) ? Reject : Unknown,
-                tracker.inferFastPathDecision(txnId, extraCoordVotes, extraRejects)
+                tracker.inferFastPathDecision(txnId, scope, extraCoordVotes, extraRejects)
             );
 
         switch (fastPath)

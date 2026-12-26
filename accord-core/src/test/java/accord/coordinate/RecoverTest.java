@@ -19,16 +19,56 @@
 package accord.coordinate;
 
 import accord.api.RoutingKey;
+import accord.impl.mock.MockCluster;
+import accord.impl.mock.MockStore;
+import accord.impl.mock.MockTopologyService;
 import accord.local.*;
+import accord.messages.AbstractRequest;
+import accord.messages.BeginRecovery;
+import accord.messages.GetMaxConflict;
+import accord.messages.Message;
+import accord.messages.PreAccept;
+import accord.messages.Request;
+import accord.primitives.Keys;
+import accord.primitives.Range;
+import accord.primitives.SaveStatus;
 import accord.primitives.Status;
+import accord.primitives.Txn;
 import accord.primitives.TxnId;
+import accord.topology.Topology;
 
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
+import static accord.NetworkFilter.anyId;
+import static accord.NetworkFilter.isId;
+import static accord.NetworkFilter.notMessageType;
+import static accord.Utils.id;
+import static accord.Utils.idList;
+import static accord.Utils.ids;
+import static accord.Utils.shard;
+import static accord.Utils.spinUntilSuccess;
+import static accord.Utils.topology;
+import static accord.Utils.writeTxn;
 import static accord.impl.InMemoryCommandStore.inMemory;
+import static accord.impl.IntKey.keys;
+import static accord.impl.IntKey.range;
+import static accord.primitives.Routable.Domain.Key;
+import static accord.primitives.Txn.Kind.Write;
+import static accord.primitives.TxnId.FastPath.PrivilegedCoordinatorWithDeps;
+import static accord.primitives.TxnId.FastPath.Unoptimised;
+import static accord.primitives.TxnId.MediumPath.NoMediumPath;
+import static accord.utils.async.AsyncChainUtils.getUninterruptibly;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class RecoverTest
 {
@@ -56,6 +96,93 @@ public class RecoverTest
     {
         CommandStore commandStore = getCommandShard(node, key);
         Assertions.assertFalse(inMemory(commandStore).hasCommand(txnId));
+    }
+
+    /**
+     * Node 6 replaces node 5. A write of the first epoch is decided with the votes of nodes 1 to 3 and acknowledged, and node 1
+     * fails before the others learn of it. Nodes 2 to 4 have synced for the second epoch, so node 6 can coordinate a transaction
+     * in it, but node 6 hasn't synced itself, so this transaction doesn't have the write as a dependency.
+     */
+    @Test
+    void laterCoordinatorHasNotSynced() throws Throwable
+    {
+        Keys keys = keys(150);
+        Range range = range(100, 200);
+        try (MockCluster cluster = MockCluster.builder().nodes(6).topology(topology(1, shard(range, idList(1, 2, 3, 4, 5)))).build())
+        {
+            reportReady(cluster, 1, 1, 2, 3, 4, 5);
+            Node node1 = cluster.get(1);
+            Txn txn = writeTxn(keys);
+            TxnId txnId = node1.nextTxnId(txn);
+            assertTrue(txnId.is(PrivilegedCoordinatorWithDeps));
+
+            // nodes 4 and 5 get a later transaction first, so they don't vote for the write
+            cluster.networkFilter.isolate(ids(1, 3));
+            Node node5 = cluster.get(5);
+            TxnId next;
+            do next = node5.nextTxnId(txn, Unoptimised, NoMediumPath);
+            while (next.compareTo(txnId) < 0);
+            TxnId other = next;
+            assertThrows(ExecutionException.class, () -> getUninterruptibly(node5.coordinate(other, txn), 10, TimeUnit.SECONDS));
+
+            cluster.networkFilter.clear();
+            Predicate<Message> isOfWrite = message -> message instanceof AbstractRequest && ((AbstractRequest<?, ?>) message).txnId.equals(txnId);
+            cluster.networkFilter.addFilter(isId(idList(1)), isId(ids(2, 6)), isOfWrite.and(notMessageType(PreAccept.class)));
+            // with their answers it would take the slow path
+            cluster.networkFilter.addFilter(isId(ids(4, 5)), isId(idList(1)), message -> true);
+            assertEquals(MockStore.RESULT, getUninterruptibly(node1.coordinate(txnId, txn), 10, TimeUnit.SECONDS));
+
+            cluster.networkFilter.isolate(id(1));
+            AtomicBoolean canRecover = new AtomicBoolean();
+            cluster.networkFilter.addFilter(anyId(), anyId(), message -> message instanceof BeginRecovery && !canRecover.get());
+            cluster.networkFilter.addFilter(anyId(), isId(idList(6)), message -> message instanceof Request);
+            TxnId[] later = new TxnId[1];
+            // node 6 can't sync, and only node 2 gets the later transaction
+            Predicate<Message> isPreAcceptOfLater = message -> message instanceof PreAccept && ((PreAccept) message).txnId.equals(later[0]);
+            cluster.networkFilter.addFilter(isId(idList(6)), isId(idList(2)), notMessageType(GetMaxConflict.class).and(isPreAcceptOfLater.negate()));
+            cluster.networkFilter.addFilter(isId(idList(6)), isId(idList(1, 3, 4, 5, 6)), notMessageType(GetMaxConflict.class));
+            Topology replaced = topology(2, shard(range, idList(1, 2, 3, 4, 6)));
+            for (Node node : cluster)
+                node.topology().reportTopology(replaced);
+            for (Node node : cluster.nodes(2, 3, 4))
+                getUninterruptibly(((MockTopologyService) node.topology().topologyService()).ackFor(2).coordinate, 10, TimeUnit.SECONDS);
+            reportReady(cluster, 2, 2, 3, 4);
+
+            Node node2 = cluster.get(2);
+            Node node6 = cluster.get(6);
+            later[0] = node6.nextTxnId(txn);
+            assertEquals(2, later[0].epoch());
+            assertTrue(later[0].is(PrivilegedCoordinatorWithDeps));
+            node6.coordinate(later[0], txn).begin((success, failure) -> {});
+            spinUntilSuccess(() -> assertEquals(SaveStatus.PreAcceptedWithDeps, status(node2, later[0], keys, 2)));
+
+            // node 2 recovers the write, and not the later transaction before it
+            cluster.networkFilter.isolate(idList(3, 6));
+            cluster.networkFilter.addFilter(isId(idList(4, 5)), anyId(), message -> message instanceof Request);
+            cluster.networkFilter.addFilter(isId(idList(2)), anyId(), message -> message instanceof AbstractRequest && ((AbstractRequest<?, ?>) message).txnId.equals(later[0]));
+            canRecover.set(true);
+            for (Node node : cluster.nodes(2, 4, 5))
+                spinUntilSuccess(() -> assertEquals(SaveStatus.Applied, status(node, txnId, keys, 1)));
+        }
+    }
+
+    private static void reportReady(MockCluster cluster, long epoch, int... nodes)
+    {
+        for (Node node : cluster)
+        {
+            for (int id : nodes)
+                node.topology().onReadyToCoordinate(id(id), epoch);
+        }
+    }
+
+    private static SaveStatus status(Node node, TxnId txnId, Keys keys, long epoch) throws Throwable
+    {
+        AtomicReference<SaveStatus> status = new AtomicReference<>();
+        getUninterruptibly(node.commandStores().forEach("Test", txnId, keys.toParticipants(), epoch, epoch, safeStore -> {
+            StoreParticipants participants = StoreParticipants.read(safeStore, keys.toParticipants(), txnId);
+            status.set(safeStore.get(txnId, participants).current().saveStatus());
+        }));
+        return status.get();
     }
 
     private static void assertTimeout(Future<?> f)
