@@ -53,6 +53,7 @@ import accord.utils.btree.BTreeRemoval;
 import accord.utils.btree.BulkIterator;
 import accord.utils.btree.UpdateFunction;
 
+import static accord.local.ExecutionContext.unstoppable;
 import static accord.utils.ArrayBuffers.cachedAny;
 import static accord.utils.ArrayBuffers.cachedTxnIds;
 
@@ -148,6 +149,7 @@ public class DefaultLocalListeners implements LocalListeners
             @Override public ExecutionSequence executionSequence() { return ExecutionSequence.UNSEQUENCED; }
             @Override public String reason() { return "Notify"; }
             @Override public String toString() { return describe(); }
+            @Override public boolean isUnstoppable() { return true; }
         };
 
     /*
@@ -588,7 +590,7 @@ public class DefaultLocalListeners implements LocalListeners
                 break;
 
             entry.copyListenersTo(notify);
-            commandStore.execute(entry, safeStore -> {
+            commandStore.execute(unstoppable(entry), safeStore -> {
                 SafeCommand safeCommand = safeStore.unsafeGetNoLogFault(entry);
                 Command command = safeCommand.current();
                 SaveStatus saveStatus = command.saveStatus();
@@ -616,7 +618,7 @@ public class DefaultLocalListeners implements LocalListeners
             sorted.sort(TxnId::compareTo);
             for (TxnId waitingId : sorted)
             {
-                commandStore.execute(ExecutionContext.unsequenced(waitingId, "Refresh Redundant Dependencies"), safeStore -> {
+                commandStore.execute(unstoppable(ExecutionContext.unsequenced(waitingId, "Refresh Redundant Dependencies")), safeStore -> {
                     Commands.maybeExecute(safeStore, safeStore.unsafeGetNoLogFault(waitingId), false, true);
                 }, commandStore.agent());
             }

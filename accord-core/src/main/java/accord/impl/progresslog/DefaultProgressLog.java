@@ -75,6 +75,7 @@ import static accord.impl.progresslog.Progress.Queued;
 import static accord.impl.progresslog.TxnStateKind.Home;
 import static accord.impl.progresslog.TxnStateKind.Waiting;
 import static accord.local.Command.NotDefined.uninitialised;
+import static accord.local.ExecutionContext.unstoppable;
 import static accord.local.RedundantStatus.Property.QUORUM_APPLIED;
 import static accord.primitives.Routables.Slice.Minimal;
 import static accord.primitives.SaveStatus.ReadyToExecute;
@@ -410,7 +411,7 @@ public class DefaultProgressLog implements ProgressLog, Consumer<SafeCommandStor
             {
                 // the command might be invalidated, which should be established on load, so simply load the command
                 TxnId txnId = state.txnId;
-                safeStore.commandStore().execute(ExecutionContext.unsequenced(txnId, "Clear Progress"), safeStore0 -> {
+                safeStore.commandStore().execute(unstoppable(ExecutionContext.unsequenced(txnId, "Clear Progress")), safeStore0 -> {
                     // performs a safe cleanup, which should notify any listeners
                     safeStore0.unsafeGetNoLogFault(txnId);
                 }, node.agent());
@@ -1007,14 +1008,14 @@ public class DefaultProgressLog implements ProgressLog, Consumer<SafeCommandStor
     @Override
     public void maybeNotify()
     {
-        if (stopped)
-            return;
-
         maybeNotify(node.recentElapsed(MICROSECONDS));
     }
 
     private void maybeNotify(long nowMicros)
     {
+        if (stopped)
+            return;
+
         nowMicros += RUN_AHEAD_MICROS;
         if (timers.shouldWake(nowMicros) && scheduledUpdater.compareAndSet(this, 0, 1))
             commandStore.execute((ExecutionContext.Empty) () -> "Run ProgressLog", this, node.agent());

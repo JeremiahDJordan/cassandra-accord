@@ -56,6 +56,7 @@ import accord.utils.SortedList.MergeCursor;
 
 import static accord.api.ProtocolModifiers.isTransitiveDependencyVisible;
 import static accord.local.CommandSummaries.SummaryStatus.APPLIED;
+import static accord.local.ExecutionContext.unstoppable;
 import static accord.local.cfk.CommandsForKey.InternalStatus.COMMITTED;
 import static accord.local.cfk.CommandsForKey.InternalStatus.INVALIDATED;
 import static accord.local.cfk.CommandsForKey.InternalStatus.PRUNED;
@@ -879,7 +880,7 @@ class Updating
 
     static void updateUnmanagedAsync(CommandStore commandStore, TxnId txnId, RoutingKey key, NotifySink notifySink)
     {
-        ExecutionContext context = ExecutionContext.unsequencedWrite(txnId, RoutingKeys.of(key), "Update unmanaged CommandsForKey");
+        ExecutionContext context = unstoppable(ExecutionContext.unsequencedWrite(txnId, RoutingKeys.of(key), "Update unmanaged CommandsForKey"));
         commandStore.execute(context, safeStore -> {
             SafeCommandsForKey safeCommandsForKey = safeStore.get(key);
             CommandsForKey cur = safeCommandsForKey.current();
