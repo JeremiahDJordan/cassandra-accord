@@ -83,6 +83,7 @@ import static accord.topology.EpochReady.done;
 import static accord.api.DataStore.FetchKind.Sync;
 import static accord.local.CommandStores.GainOwnership.NEW_RANGE;
 import static accord.local.CommandStores.GainOwnership.REASSIGNED;
+import static accord.primitives.AbstractRanges.UnionMode.MERGE_ADJACENT;
 import static accord.primitives.Routables.Slice.Minimal;
 import static accord.utils.Invariants.illegalState;
 import static java.util.stream.Collectors.toList;
@@ -1280,6 +1281,27 @@ public abstract class CommandStores implements AsyncExecutorFactory
                 logger.warn("{} did not record that it lost {} in epoch {}, doing so now", shard.store, removed, (Long)epoch);
                 results.add(shard.store.unbootstrap(epoch, ranges.prefix(i + 1), removed).get().active);
             }
+        }
+        return results.isEmpty() ? AsyncResults.success(null) : AsyncResults.reduce(results, Reduce.toNull());
+    }
+
+    /**
+     * If a range is regained, the command store that lost it is marked only after the topology is saved, so this is done again
+     * at each start. Two stores have the same range only if the later one has regained it. To be called after
+     * {@link #repeatLostUnbootstraps}, and before the journal is replayed.
+     */
+    public synchronized AsyncResult<Void> markRegainedPermanentlyUnsafeToRead()
+    {
+        List<AsyncResult<Void>> results = new ArrayList<>();
+        Ranges later = Ranges.EMPTY;
+        for (int i = current.shards.length - 1; i >= 0; --i)
+        {
+            ShardHolder shard = current.shards[i];
+            Ranges all = shard.ranges().all();
+            Ranges regained = all.without(shard.ranges().currentRanges()).slice(later, Minimal);
+            if (!regained.isEmpty())
+                results.add(shard.store.markPermanentlyUnsafeToRead(regained).beginAsResult());
+            later = later.union(MERGE_ADJACENT, all);
         }
         return results.isEmpty() ? AsyncResults.success(null) : AsyncResults.reduce(results, Reduce.toNull());
     }
