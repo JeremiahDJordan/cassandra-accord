@@ -151,6 +151,17 @@ public abstract class SafeCommandStore implements RangesForEpochSupplier, Redund
         return maybeCleanup(safeCommand);
     }
 
+    /**
+     * As {@link #ifInitialised}, but only for internal bookkeeping, as the command can have lost some of its history
+     */
+    public @Nullable SafeCommand ifInitialisedNoLogFault(TxnId txnId)
+    {
+        SafeCommand safeCommand = getInternal(txnId);
+        if (safeCommand == null || safeCommand.current().saveStatus().isUninitialised())
+            return null;
+        return maybeCleanup(FULL_UNSAFE, safeCommand);
+    }
+
     // decidedExecuteAt == null if not yet PreCommitted
 
     /**

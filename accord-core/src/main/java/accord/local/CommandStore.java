@@ -1138,8 +1138,16 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
                     tryExecuteListeningLoop(safeStore, visited, limit, txnIds, done);
                 }
             }
-        }, agent);
+        }, failing(done));
         return done;
+    }
+
+    private BiConsumer<Object, Throwable> failing(SettableResult<Void> done)
+    {
+        return (success, fail) -> {
+            if (fail != null && !done.tryFailure(fail))
+                agent.accept(null, fail);
+        };
     }
 
     private void tryExecuteListeningLoop(SafeCommandStore safeStore, Set<TxnId> visited, TxnId limit, List<TxnId> txnIds, SettableResult<Void> done)
@@ -1182,7 +1190,7 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
             {
                 //noinspection DataFlowIssue
                 safeStore = safeStore;
-                execute(context, safeStore0 -> { tryExecuteListening(safeStore0, waitingOn, iterator, done); }, agent);
+                execute(context, safeStore0 -> { tryExecuteListening(safeStore0, waitingOn, iterator, done); }, failing(done));
             }
             else
             {
@@ -1222,7 +1230,7 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
                 tryExecuteListening(safeStore0, iterator, done);
             };
 
-            Commands.maybeExecute(safeStore, safeCommand, safeCommand.current(), true, true, NotifyWaitingOnPlus.adapter(continuation, true, true));
+            Commands.maybeExecute(safeStore, safeCommand, safeCommand.current(), true, true, NotifyWaitingOnPlus.adapter(continuation, fail -> failing(done).accept(null, fail), true, true));
         }
         catch (Throwable t)
         {
