@@ -21,6 +21,7 @@ package accord.coordinate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
@@ -35,11 +36,15 @@ import accord.impl.mock.MockStore;
 import accord.impl.mock.Network;
 import accord.local.Node;
 import accord.local.Node.Id;
+import accord.local.RefuseRequests;
+import accord.messages.InformDurable;
 import accord.messages.PreAccept;
+import accord.messages.ReadData;
 import accord.primitives.Ballot;
 import accord.primitives.Deps;
 import accord.primitives.FullRoute;
 import accord.primitives.Keys;
+import accord.primitives.Ranges;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.topology.Shard;
@@ -51,6 +56,8 @@ import accord.utils.async.AsyncChainUtils;
 import accord.utils.async.AsyncResult;
 import accord.utils.async.AsyncResults;
 
+import static accord.NetworkFilter.anyId;
+import static accord.NetworkFilter.isMessageType;
 import static accord.Utils.idList;
 import static accord.Utils.idSet;
 import static accord.Utils.shard;
@@ -107,6 +114,31 @@ public class ExecuteTxnTest
             List<Coordination> coordinations = new ArrayList<>();
             node.coordinations().forEach(txnId, coordinations::add);
             Assertions.assertTrue(coordinations.stream().noneMatch(ExecuteTxn.class::isInstance), coordinations::toString);
+        }
+    }
+
+    @Test
+    public void refusingCoordinatorIsNotStable() throws Exception
+    {
+        Topology topology = new Topology(1, shard(range(100, 200), idList(1, 2, 3), idSet(1, 2, 3)));
+        try (MockCluster cluster = MockCluster.builder().nodes(3).topology(topology).topologySorter(new Unreadable()).build())
+        {
+            Node node = cluster.get(1);
+            RefuseRequests.refuse(node, Ranges.of(range(100, 200)));
+            // only node 2 commits, and nobody can read
+            cluster.networkFilter.isolate(new Id(3));
+            cluster.networkFilter.addFilter(anyId(), anyId(), isMessageType(ReadData.class));
+            List<InformDurable> informed = new CopyOnWriteArrayList<>();
+            cluster.networkFilter.addFilter(anyId(), anyId(), message -> {
+                if (message instanceof InformDurable)
+                    informed.add((InformDurable) message);
+                return false;
+            });
+
+            TxnId txnId = node.nextTxnIdWithDefaultFlags(KEYS, Write, Key);
+            Assertions.assertThrows(ExecutionException.class, () -> execute(node, ExecutePath.RECOVER, Ballot.MAX, txnId, writeTxn(KEYS)));
+            Thread.sleep(500);
+            Assertions.assertTrue(informed.isEmpty(), informed::toString);
         }
     }
 
