@@ -186,7 +186,7 @@ public class ExecuteSyncPoint extends AbstractCoordination<Route<Range>, Durabil
             slow.remove(from);
             // TODO (expected): handle partial successes to achieve durability quorums
             update(ok.unavailable != null && !ok.unavailable.isEmpty()
-                   ? tracker.recordFailure(from)
+                   ? tracker.recordUnavailable(from, node.topology().active().ownedBefore(from, ok.unavailable))
                    : tracker.recordSuccess(from)
             );
         }
