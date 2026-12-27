@@ -2453,7 +2453,11 @@ public class CommandsForKey extends CommandsForKeyUpdate
                 if (maxAppliedWriteByExecuteAt >= 0)
                 {
                     for (int i = 0 ; i < maxAppliedWriteByExecuteAt ; ++i)
-                        Invariants.require(committedByExecuteAt[i].compareTo(APPLIED) >= 0 || committedByExecuteAt[i].isSyncPoint() || !reportLinearizabilityViolations());
+                    {
+                        TxnInfo txn = committedByExecuteAt[i];
+                        if (txn.compareTo(APPLIED) < 0 && !txn.isSyncPoint() && reportLinearizabilityViolations())
+                            throw Invariants.illegalState("%s should have been applied on %s before %s; pruned before %s", txn, key, committedByExecuteAt[maxAppliedWriteByExecuteAt], prunedBefore());
+                    }
                     for (int i = maxAppliedWriteByExecuteAt + 1; i < committedByExecuteAt.length ; ++i)
                         Invariants.require(committedByExecuteAt[i].kind() != Kind.Write || committedByExecuteAt[i].status().compareTo(APPLIED) < 0);
                 }
