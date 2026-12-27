@@ -215,7 +215,8 @@ class Bootstrap
     final Ranges all;
 
     // cleared to empty when we no longer own the ranges; see maybeComplete()
-    Ranges allValid, remaining;
+    volatile Ranges allValid;
+    Ranges remaining;
 
     public Bootstrap(Node node, CommandStore commandStore, long epoch, Ranges ranges, BootstrapReason reason)
     {
@@ -280,7 +281,15 @@ class Bootstrap
 
     private void withMaxConflict(int attempt, boolean refusing)
     {
-        CoordinateMaxConflict.maxConflict(node, all).begin((success, fail) -> {
+        Ranges ranges = allValid;
+        if (ranges.isEmpty())
+        {
+            // we no longer own any of the ranges, but others may still wait for us to be ready to coordinate
+            withQuorumBound(attempt, refusing);
+            return;
+        }
+
+        CoordinateMaxConflict.maxConflict(node, ranges).begin((success, fail) -> {
             if (fail != null) commandStore.agent().ownershipEvents().onFailedBootstrap(attempt, "MaxConflict", allValid, () -> withMaxConflict(attempt + 1, refusing), doNotRetry(fail), fail);
             else
             {
