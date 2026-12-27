@@ -228,6 +228,12 @@ public class CoordinateTransaction extends CoordinatePreAccept<Result>
         }
 
         @Override
+        protected boolean abort(Refuse.MinMax refuses)
+        {
+            return refuses.max != Refuse.NONE;
+        }
+
+        @Override
         public void acceptInternal(ReplyList<PreAcceptReply> replies, Throwable failure)
         {
             if (failure != null)
