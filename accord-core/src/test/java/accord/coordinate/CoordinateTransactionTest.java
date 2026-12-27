@@ -30,12 +30,18 @@ import accord.impl.mock.MockStore;
 import accord.local.Node;
 import accord.local.SafeCommand;
 import accord.local.SafeCommandStore;
+import accord.messages.PreAccept;
 import accord.primitives.Keys;
 import accord.primitives.Ranges;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
 
+import static accord.NetworkFilter.anyId;
+import static accord.NetworkFilter.isId;
+import static accord.NetworkFilter.isMessageType;
+import static accord.NetworkFilter.notMessageType;
 import static accord.Utils.id;
+import static accord.Utils.idList;
 import static accord.Utils.ids;
 import static accord.Utils.ranges;
 import static accord.Utils.writeTxn;
@@ -128,6 +134,24 @@ public class CoordinateTransactionTest
 
             Txn txn = writeTxn(keys(10));
             Result result = getUninterruptibly(cluster.get(id(1)).coordinate(txn));
+            assertEquals(MockStore.RESULT, result);
+        }
+    }
+
+    @Test
+    void commitWithoutPreAcceptTest() throws Throwable
+    {
+        try (MockCluster cluster = MockCluster.builder().nodes(3).replication(3).build())
+        {
+            Node node = cluster.get(1);
+            // a conflict with a later timestamp, so that the next transaction needs the slow path
+            coordinate(node, 1000000, keys(10));
+
+            // node 2 only answers the PreAccept, so node 3 is needed for a quorum, but doesn't have the transaction
+            cluster.networkFilter.addFilter(anyId(), isId(idList(3)), isMessageType(PreAccept.class));
+            cluster.networkFilter.addFilter(anyId(), isId(idList(2)), notMessageType(PreAccept.class));
+
+            Result result = getUninterruptibly(node.coordinate(writeTxn(keys(10))));
             assertEquals(MockStore.RESULT, result);
         }
     }
