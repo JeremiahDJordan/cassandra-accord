@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
@@ -41,6 +42,7 @@ import accord.impl.TestAgent;
 import accord.impl.mock.MockCluster;
 import accord.local.Node;
 import accord.local.ShardDistributor;
+import accord.local.TimeService;
 import accord.local.durability.DurabilityService.SyncLocal;
 import accord.local.durability.DurabilityService.SyncReadable;
 import accord.local.durability.DurabilityService.SyncRemote;
@@ -60,14 +62,16 @@ import accord.primitives.TxnId;
 import accord.topology.Topology;
 import accord.utils.ThreadPoolScheduler;
 import accord.utils.async.AsyncChainUtils;
+import accord.utils.async.AsyncResult;
 
+import static accord.NetworkFilter.isId;
 import static accord.Utils.createNode;
 import static accord.Utils.idList;
 import static accord.Utils.shard;
 import static accord.Utils.topology;
 
 /**
- * The size of the ranges a node agrees sync points for
+ * The ranges a node agrees sync points for
  */
 public class ShardDurabilitySplitsTest
 {
@@ -78,9 +82,17 @@ public class ShardDurabilitySplitsTest
     @Test
     public void rangesGrowAgainAfterTimeouts() throws Exception
     {
-        List<Integer> sizes = sync(4, (i, size) -> i < 2 ? Outcome.TIMEOUT : Outcome.SUCCESS);
-        Assertions.assertEquals(Arrays.asList(800, 400, 200), sizes.subList(0, 3), sizes::toString);
+        // one in the background, and then the first of a request, which tries all that is left at once
+        List<Integer> requested = new ArrayList<>();
+        List<Integer> sizes = sync(4, (i, size) -> {
+            if (size > 800)
+                requested.add(i);
+            return i == 0 || size > 800 && requested.size() == 1 ? Outcome.TIMEOUT : Outcome.SUCCESS;
+        });
+        Assertions.assertEquals(Arrays.asList(800, 400), sizes.subList(0, 2), sizes::toString);
+        Assertions.assertEquals(400, sizes.get(requested.get(0) + 1), sizes::toString);
         Assertions.assertTrue(sizes.lastIndexOf(800) > 0, sizes::toString);
+        Assertions.assertTrue(sizes.lastIndexOf(6400) > requested.get(0), sizes::toString);
     }
 
     @Test
@@ -95,8 +107,8 @@ public class ShardDurabilitySplitsTest
             timeouts.incrementAndGet();
             return Outcome.TIMEOUT;
         });
-        // three until the size is found, and then one for each time that larger ranges are tried
-        Assertions.assertTrue(timeouts.get() > 3 && timeouts.get() <= 3 + requests, () -> timeouts + " timeouts: " + sizes);
+        // four until the size is found, one of them for the whole range, and then one for each time that larger ranges are tried
+        Assertions.assertTrue(timeouts.get() > 4 && timeouts.get() <= 4 + requests, () -> timeouts + " timeouts: " + sizes);
     }
 
     @Test
@@ -104,8 +116,67 @@ public class ShardDurabilitySplitsTest
     {
         for (Outcome collision : new Outcome[] { Outcome.PREEMPTED, Outcome.REJECTED })
         {
-            List<Integer> sizes = sync(1, (i, size) -> i % 2 == 0 ? collision : Outcome.SUCCESS);
-            Assertions.assertEquals(Collections.nCopies(sizes.size(), 800), sizes, collision::toString);
+            List<Integer> requested = new ArrayList<>();
+            List<Integer> sizes = sync(1, (i, size) -> {
+                if (size > 800)
+                    requested.add(size);
+                return i == 0 || size > 800 && requested.size() == 1 ? collision : Outcome.SUCCESS;
+            });
+            Assertions.assertEquals(Arrays.asList(800, 800), sizes.subList(0, 2), collision::toString);
+            // the second attempt can leave out what the background has covered since
+            Assertions.assertTrue(requested.size() > 1 && requested.get(1) >= requested.get(0) - 800, requested::toString);
+        }
+    }
+
+    @Test
+    public void requestSkipsWhatAnotherNodeHasCovered() throws Exception
+    {
+        Topology topology = topology(1, shard(RANGE, idList(1, 2, 3)));
+        Range low = IntKey.range(0, 1600);
+        try (MockCluster cluster = MockCluster.builder().nodes(3).topology(topology).agent(ImpatientAgent::new).build())
+        {
+            CountDownLatch asked = new CountDownLatch(1), covered = new CountDownLatch(1);
+            List<Ranges> afterCovered = Collections.synchronizedList(new ArrayList<>());
+            cluster.networkFilter.addFilter(isId(idList(1)), isId(idList(2, 3)), message -> {
+                if (!(message instanceof PreAccept))
+                    return false;
+                asked.countDown();
+                if (covered.getCount() > 0)
+                    return true;
+                afterCovered.add(((PreAccept) message).scope.toRanges());
+                return false;
+            });
+
+            AsyncResult<?> request = sync(cluster.get(1), RANGE, SyncLocal.Self, SyncRemote.NoRemote);
+            Assertions.assertTrue(asked.await(10, TimeUnit.SECONDS));
+            // done once node 1 has counted the sync point of node 2
+            AsyncResult<?> lowRequest = sync(cluster.get(1), low, SyncLocal.Self, SyncRemote.NoRemote);
+            sync(cluster.get(2), low, SyncLocal.NoLocal, SyncRemote.Quorum);
+            AsyncChainUtils.getUninterruptibly(lowRequest, 30, TimeUnit.SECONDS);
+            Assertions.assertFalse(request.isDone());
+            covered.countDown();
+
+            AsyncChainUtils.getUninterruptibly(request, 30, TimeUnit.SECONDS);
+            Assertions.assertTrue(afterCovered.contains(Ranges.of(IntKey.range(1600, 6400))), afterCovered::toString);
+        }
+    }
+
+    private static AsyncResult<?> sync(Node node, Range range, SyncLocal local, SyncRemote remote)
+    {
+        return node.durability().sync("test", Txn.Kind.ExclusiveSyncPoint, Ranges.of(range), local, remote, SyncReadable.UnknownReadable, 30, TimeUnit.SECONDS);
+    }
+
+    private static class ImpatientAgent extends TestAgent
+    {
+        ImpatientAgent(TimeService time)
+        {
+            super(time);
+        }
+
+        @Override
+        public long retrySyncPointDelay(Node node, int attempt, TimeUnit units)
+        {
+            return units.convert(100, TimeUnit.MILLISECONDS);
         }
     }
 
