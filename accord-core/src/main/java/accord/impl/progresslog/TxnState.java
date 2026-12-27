@@ -72,7 +72,8 @@ public class TxnState extends WaitingState implements ExecutionContext
                 break;
             case Queued:
                 int attempts = updated == TxnStateKind.Home ? homeRunCounter() : waitingRunCounter();
-                if (owner.isCatchingUp() && attempts == 0)
+                boolean isCatchingUp = owner.isCatchingUp() && (updated == TxnStateKind.Waiting || owner.isBeforeCatchUp(txnId));
+                if (isCatchingUp && attempts == 0)
                 {
                     newDelay = 1;
                 }
@@ -87,7 +88,7 @@ public class TxnState extends WaitingState implements ExecutionContext
                         case Home:
                             newDelay = owner.commandStore.agent().slowCoordinatorDelay(owner.node, safeStore, txnId, MICROSECONDS, 1 + attempts);
                     }
-                    if (owner.isCatchingUp())
+                    if (isCatchingUp)
                         newDelay = Math.min(newDelay, SECONDS.toMicros(attempts));
                 }
                 Invariants.require(newDelay > 0);
