@@ -18,6 +18,9 @@
 
 package accord.coordinate;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
@@ -46,7 +49,6 @@ import accord.utils.async.AsyncChainUtils;
 import accord.utils.async.AsyncResult;
 import accord.utils.async.AsyncResults;
 
-import static accord.Utils.id;
 import static accord.Utils.idList;
 import static accord.Utils.idSet;
 import static accord.Utils.shard;
@@ -55,9 +57,10 @@ import static accord.impl.IntKey.keys;
 import static accord.impl.IntKey.range;
 import static accord.primitives.Routable.Domain.Key;
 import static accord.primitives.Txn.Kind.Write;
+import static accord.primitives.TxnId.FastPath.PrivilegedCoordinatorWithDeps;
 
 /**
- * Node 4 executes a recovered transaction, and all replicas of its key are catching up
+ * Executes a transaction while replicas of its key are catching up
  */
 public class ExecuteTxnTest
 {
@@ -82,6 +85,23 @@ public class ExecuteTxnTest
         assertExhausted(BLIND_WRITE, idList(1, 2, 3));
     }
 
+    @Test
+    public void unreadablePrivilegedCoordinatorHandsOver() throws Exception
+    {
+        Topology topology = new Topology(1, shard(range(100, 200), idList(1, 2, 3), idSet(1, 2, 3)));
+        try (MockCluster cluster = MockCluster.builder().nodes(3).topology(topology).topologySorter(new Unreadable(1)).build())
+        {
+            Node node = cluster.get(1);
+            TxnId next = node.nextTxnIdWithDefaultFlags(KEYS, Write, Key);
+            TxnId txnId = new TxnId(next.epoch(), next.hlc(), PrivilegedCoordinatorWithDeps.bits, Write, Key, next.node);
+            execute(node, ExecutePath.FAST, Ballot.ZERO, txnId, writeTxn(KEYS));
+
+            List<Coordination> coordinations = new ArrayList<>();
+            node.coordinations().forEach(txnId, coordinations::add);
+            Assertions.assertTrue(coordinations.stream().noneMatch(ExecuteTxn.class::isInstance), coordinations::toString);
+        }
+    }
+
     private static void assertExhausted(Txn txn, SortedArrayList<Id> stale)
     {
         ExecutionException e = Assertions.assertThrows(ExecutionException.class, () -> execute(txn, stale));
@@ -96,22 +116,33 @@ public class ExecuteTxnTest
         try (MockCluster cluster = MockCluster.builder()
                                               .nodes(4)
                                               .topology(new Topology(1, Shard.NO_NODES, Shard.NO_NODES, stale, other, shard))
-                                              .topologySorter(new Unreadable())
+                                              .topologySorter(new Unreadable(1, 2, 3))
                                               .build())
         {
             Node node = cluster.get(4);
-            TxnId txnId = node.nextTxnIdWithDefaultFlags(KEYS, Write, Key);
-            FullRoute<?> route = node.computeRoute(txnId, KEYS);
-            Topologies topologies = node.topology().active().withUnsyncedEpochs(route, txnId, txnId);
-            AsyncResult.Settable<Result> executed = AsyncResults.settable();
-            new ExecuteTxn(node, node.someExclusiveExecutor(), topologies, route, Ballot.MAX, ExecutePath.RECOVER, CoordinationFlags.none(),
-                           txnId, txn, txnId, Deps.NONE, Deps.NONE, executed.settingCallback()).start();
-            AsyncChainUtils.getUninterruptibly(executed, 10, TimeUnit.SECONDS);
+            execute(node, ExecutePath.RECOVER, Ballot.MAX, node.nextTxnIdWithDefaultFlags(KEYS, Write, Key), txn);
         }
+    }
+
+    private static void execute(Node node, ExecutePath path, Ballot ballot, TxnId txnId, Txn txn) throws Exception
+    {
+        FullRoute<?> route = node.computeRoute(txnId, KEYS);
+        Topologies topologies = node.topology().active().withUnsyncedEpochs(route, txnId, txnId);
+        AsyncResult.Settable<Result> executed = AsyncResults.settable();
+        new ExecuteTxn(node, node.someExclusiveExecutor(), topologies, route, ballot, path, CoordinationFlags.none(),
+                       txnId, txn, txnId, Deps.NONE, Deps.NONE, executed.settingCallback()).start();
+        AsyncChainUtils.getUninterruptibly(executed, 10, TimeUnit.SECONDS);
     }
 
     private static class Unreadable implements TopologySorter.Supplier, TopologySorter
     {
+        private final Set<Id> unreadable;
+
+        private Unreadable(int... unreadable)
+        {
+            this.unreadable = idSet(unreadable);
+        }
+
         @Override
         public TopologySorter get(Topology topology)
         {
@@ -133,7 +164,7 @@ public class ExecuteTxnTest
         @Override
         public NodeStatus status(Id node)
         {
-            return node.equals(id(4)) ? NodeStatus.HEALTHY : NodeStatus.UNREADABLE;
+            return unreadable.contains(node) ? NodeStatus.UNREADABLE : NodeStatus.HEALTHY;
         }
     }
 }
