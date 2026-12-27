@@ -1236,6 +1236,27 @@ public abstract class CommandStores implements AsyncExecutorFactory
         return results.isEmpty() ? AsyncResults.success(null) : AsyncResults.reduce(results, Reduce.toNull());
     }
 
+    /**
+     * If a range is regained, the command store that lost it is marked only after the topology is saved, so this is done again
+     * at each start. Two stores have the same range only if the later one has regained it. To be called after
+     * {@link #repeatLostUnbootstraps}, and before the journal is replayed.
+     */
+    public synchronized AsyncResult<Void> markRegainedPermanentlyUnsafeToRead()
+    {
+        List<AsyncResult<Void>> results = new ArrayList<>();
+        Ranges later = Ranges.EMPTY;
+        for (int i = current.shards.length - 1; i >= 0; --i)
+        {
+            ShardHolder shard = current.shards[i];
+            Ranges all = shard.ranges().all();
+            Ranges regained = all.without(shard.ranges().currentRanges()).slice(later, Minimal);
+            if (!regained.isEmpty())
+                results.add(shard.store.markPermanentlyUnsafeToRead(regained).beginAsResult());
+            later = later.union(MERGE_ADJACENT, all);
+        }
+        return results.isEmpty() ? AsyncResults.success(null) : AsyncResults.reduce(results, Reduce.toNull());
+    }
+
     public synchronized void resetTopology(Journal.TopologyUpdate update)
     {
         Snapshot current = this.current;
