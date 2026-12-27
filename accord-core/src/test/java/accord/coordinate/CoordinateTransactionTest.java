@@ -36,6 +36,7 @@ import accord.local.MapReduceCommandStores.Refuse;
 import accord.local.Node;
 import accord.local.SafeCommand;
 import accord.local.SafeCommandStore;
+import accord.local.UniqueTimeService.AtomicUniqueAutoStaleTimes;
 import accord.messages.AbstractRequest;
 import accord.messages.Accept;
 import accord.messages.BeginInvalidation;
@@ -148,6 +149,30 @@ public class CoordinateTransactionTest
             assertRefused(() -> invalidate(node2, node1.nextTxnId(txn), keys));
             dropped.set(Accept.NotAccept.class);
             assertRefused(() -> invalidate(node2, node1.nextTxnId(txn), keys));
+        }
+    }
+
+    /**
+     * The replica may have voted for the transaction just before it lost its log, and no other replica knows it yet
+     */
+    @Test
+    void replicaDoesNotInvalidateTransactionsFromBeforeItLostItsLog() throws Throwable
+    {
+        Range range = range(0, 100);
+        // sync points get an earlier hlc
+        try (MockCluster cluster = MockCluster.builder().nodes(5).topology(topology(1, shard(range, idList(1, 2, 3, 4, 5))))
+                                              .uniqueTime(time -> new AtomicUniqueAutoStaleTimes(time, 1, TimeUnit.MILLISECONDS)).build())
+        {
+            Node node1 = cluster.get(1);
+            Keys keys = keys(10);
+            TxnId txnId = node1.nextTxnId(writeTxn(keys));
+            getUninterruptibly(node1.commandStores().rebootstrap(node1, BootstrapReason.LOG_INCOMPLETE).reads, 30, TimeUnit.SECONDS);
+            spinUntilSuccess(() -> assertEquals(Refuse.NONE, refuses(node1, keys)), 30);
+
+            // it needs three replicas
+            cluster.networkFilter.isolate(ids(4, 5));
+            Throwable failure = assertThrows(ExecutionException.class, () -> invalidate(cluster.get(2), txnId, keys)).getCause();
+            assertTrue(failure instanceof LogFaultException || failure instanceof Timeout, failure::toString);
         }
     }
 
