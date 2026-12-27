@@ -34,6 +34,7 @@ import accord.local.durability.DurabilityService.SyncLocal;
 import accord.local.durability.DurabilityService.SyncRemote;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
+import accord.primitives.Routable.Domain;
 import accord.primitives.Timestamp;
 import accord.primitives.TxnId;
 import accord.topology.EpochReady;
@@ -48,6 +49,7 @@ import static accord.local.ExecutionContext.Empty;
 import static accord.local.RedundantStatus.Property.LOCALLY_REDUNDANT;
 import static accord.local.durability.DurabilityService.SyncReadable.UnknownReadable;
 import static accord.primitives.Routables.Slice.Minimal;
+import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
 import static accord.utils.Functions.alwaysFalse;
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
 
@@ -117,8 +119,9 @@ public class Catchup
     public static AsyncResult<Unsuccessful> catchup(Node node, long deadline, TimeUnit units, List<CommandStore> commandStores)
     {
         List<AsyncChain<Unsuccessful>> chains = new ArrayList<>(commandStores.size());
+        TxnId min = new TxnId(node.epoch(), node.uniqueNow(), ExclusiveSyncPoint, Domain.Range, node.id());
         for (CommandStore commandStore : commandStores)
-            chains.add(catchup(node, commandStore, deadline, units));
+            chains.add(catchup(node, commandStore, min, deadline, units));
 
         if (chains.isEmpty())
             return AsyncResults.success(null);
@@ -126,7 +129,10 @@ public class Catchup
         return AsyncChains.reduce(chains, Unsuccessful::merge).beginAsResult();
     }
 
-    private static AsyncChain<Unsuccessful> catchup(Node node, CommandStore commandStore, long deadline, TimeUnit units)
+    /**
+     * @param min older sync points don't cover all that we have missed, but we may apply them while we wait
+     */
+    private static AsyncChain<Unsuccessful> catchup(Node node, CommandStore commandStore, TxnId min, long deadline, TimeUnit units)
     {
         return commandStore.chain((Empty)() -> "Catchup", safeStore -> {
             Ranges ranges = safeStore.ranges().all().mergeTouching();
@@ -141,7 +147,7 @@ public class Catchup
             long timeoutMicros = Math.max(1, units.toMicros(deadline) - node.elapsed(MICROSECONDS));
             logger.info("{}: catching-up {} by agreeing a new sync point", commandStore, ranges);
             return node.durability()
-                       .sync("Catchup " + commandStore, null, ranges, SyncLocal.Self, SyncRemote.NoRemote, UnknownReadable, timeoutMicros, MICROSECONDS)
+                       .sync("Catchup " + commandStore, null, min, ranges, null, null, SyncLocal.Self, SyncRemote.NoRemote, UnknownReadable, timeoutMicros, MICROSECONDS)
                        .chain()
                        .map(ignore -> {
                            logger.info("{}: caught-up {}", commandStore, ranges);
