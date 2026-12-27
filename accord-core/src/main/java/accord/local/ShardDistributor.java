@@ -122,7 +122,8 @@ public interface ShardDistributor
         {
             Splitter<T> splitter = this.splitter.apply(Ranges.of(range));
             T totalSize = splitter.sizeOf(range);
-            T splitSize = splitter.divide(totalSize, numSplits);
+            // round up, as otherwise the remainder needs a split of its own
+            T splitSize = splitter.divide(splitter.add(totalSize, splitter.valueOf(numSplits - 1)), numSplits);
 
             T runningTotal = splitter.zero();
             int i = 0;
