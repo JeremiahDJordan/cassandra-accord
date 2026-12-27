@@ -19,6 +19,7 @@
 package accord.impl;
 
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -33,6 +34,7 @@ import accord.local.ExecutionContext;
 import accord.local.Node;
 import accord.local.RedundantBefore;
 import accord.local.RedundantStatus.SomeStatus;
+import accord.local.durability.ShardDurability;
 import accord.primitives.Keys;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
@@ -70,23 +72,40 @@ public class AbstractReplayerTest
         Topology topology2 = topology(2, shard(owned, idList(1, 2), idSet(1, 2)), shard(lost, idList(2), idSet(2)), shard(other, idList(1, 2), idSet(1, 2)));
         try (MockCluster cluster = MockCluster.builder()
                 .nodes(2)
+                .time(new MockCluster.Clock(100))
                 .topology(topology1)
                 .build())
         {
+            // Leave the durability bounds under the control of the test after the topology change.
+            for (Node node : cluster)
+            {
+                ((TestAgent) node.agent()).durabilityRetryDelayMillis = 100;
+                node.durability().shards().setShardCycleTime(1, TimeUnit.HOURS);
+            }
             cluster.nodes(1, 2).forEach(node -> node.topology().reportTopology(topology2));
             for (Node node : cluster.nodes(1, 2))
-                getUninterruptibly(((MockTopologyService) node.topology().topologyService()).ackFor(2).coordinate);
+                getUninterruptibly(((MockTopologyService) node.topology().topologyService()).ackFor(2).coordinate, 30, TimeUnit.SECONDS);
+
+            // A peer's sync point can make the epoch ready while a local request is still retrying.
+            for (Node replica : cluster)
+            {
+                spinUntilSuccess(() -> {
+                    ShardDurability.ImmutableView shards = replica.durability().shards().immutableView();
+                    while (shards.advance())
+                        Assertions.assertNull(shards.active());
+                });
+            }
 
             Node node = cluster.get(1);
             Keys keys = keys(1, 6);
-            TxnId txnId = node.nextTxnIdWithDefaultFlags(keys, Txn.Kind.Write, Routable.Domain.Key);
+            TxnId txnId = node.nextTxnIdWithDefaultFlags(2, cluster.get(2).uniqueNow(), keys, Txn.Kind.Write, Routable.Domain.Key, TxnId.Cardinality.Any);
             Result result = getUninterruptibly(CoordinateTransaction.coordinate(node, txnId, writeTxn(keys)));
             Assertions.assertNotNull(result);
 
             CommandStore store = node.commandStores().unsafeForKey(IntKey.routing(1));
             spinUntilSuccess(() -> Assertions.assertEquals(SaveStatus.Applied, saveStatus(store, txnId)));
 
-            TxnId bound = new TxnId(2, node.now(), 0, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, node.id()).addFlag(SHARD_BOUND);
+            TxnId bound = new TxnId(2, node.uniqueNow(), 0, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, node.id()).addFlag(SHARD_BOUND);
             upsert(store, owned, bound, GC_BEFORE_AND_LOCALLY_DURABLE);
             upsert(store, lost, bound, LOCALLY_APPLIED_ONLY);
             upsert(store, lost, bound, SHARD_APPLIED_ONLY);
