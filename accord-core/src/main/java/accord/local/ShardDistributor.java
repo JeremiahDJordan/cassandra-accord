@@ -92,25 +92,8 @@ public interface ShardDistributor
                 return range;
 
             T size = splitter.sizeOf(range);
-            T splitSize = splitter.divide(size, numSplits);
-            T remainder = splitter.subtract(size, splitter.multiply(splitSize, numSplits));
-            T splitPlusOneRate = remainder.equals(splitter.zero()) ? null : splitter.divide(splitter.add(remainder, splitter.valueOf(numSplits-1)), remainder);
-            T splitBegin = splitter.multiply(splitSize, from);
-            if (splitPlusOneRate != null)
-                splitBegin = splitter.add(splitBegin, splitter.divide(splitter.valueOf(from), splitPlusOneRate));
-
-            T splitEnd;
-            if (to == numSplits)
-            {
-                splitEnd = size;
-            }
-            else
-            {
-                splitEnd = splitter.multiply(splitSize, to);
-                if (splitPlusOneRate != null)
-                    splitEnd = splitter.add(splitEnd, splitter.divide(splitter.valueOf(to), splitPlusOneRate));
-            }
-
+            T splitBegin = splitter.divide(splitter.multiply(size, from), numSplits);
+            T splitEnd = splitter.divide(splitter.multiply(size, to), numSplits);
             if (splitBegin.equals(splitEnd))
                 return null;
 
@@ -122,7 +105,8 @@ public interface ShardDistributor
         {
             Splitter<T> splitter = this.splitter.apply(Ranges.of(range));
             T totalSize = splitter.sizeOf(range);
-            T splitSize = splitter.divide(totalSize, numSplits);
+            // round up, as otherwise the remainder needs a split of its own
+            T splitSize = splitter.divide(splitter.add(totalSize, splitter.valueOf(numSplits - 1)), numSplits);
 
             T runningTotal = splitter.zero();
             int i = 0;
