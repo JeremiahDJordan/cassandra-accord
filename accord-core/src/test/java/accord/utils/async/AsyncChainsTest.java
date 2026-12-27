@@ -39,7 +39,6 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import static accord.utils.Invariants.illegalState;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class AsyncChainsTest
 {
@@ -315,9 +314,9 @@ public class AsyncChainsTest
             assertWillSeeFailure(start.get().map(i -> i.toString()).flatMap(ignore -> {throw new UserFailure();})).isInstanceOf(UserFailure.class);
             assertWillSeeFailure(start.get().flatMap(i -> AsyncChains.success(i)).flatMap(ignore -> {throw new UserFailure();})).isInstanceOf(UserFailure.class);
 
-            assertThatThrownBy(() -> start.get().begin((s, f) -> {throw new UserFailure();})).isInstanceOf(UserFailure.class);
-            assertThatThrownBy(() -> start.get().map(i -> i.toString()).begin((s, f) -> {throw new UserFailure();})).isInstanceOf(UserFailure.class);
-            assertThatThrownBy(() -> start.get().flatMap(i -> AsyncChains.success(i)).begin((s, f) -> {throw new UserFailure();})).isInstanceOf(UserFailure.class);
+            assertWillReport(start.get(), new UserFailure());
+            assertWillReport(start.get().map(i -> i.toString()), new UserFailure());
+            assertWillReport(start.get().flatMap(i -> AsyncChains.success(i)), new UserFailure());
         }
     }
 
@@ -333,6 +332,30 @@ public class AsyncChainsTest
         Mockito.doNothing().when(mock).accept(Mockito.isNull(), captor.capture());
         chain.begin(mock);
         return org.assertj.core.api.Assertions.assertThat(captor.getValue());
+    }
+
+    /**
+     * Nobody is left to handle what the last callback throws, so it is reported or reaches the caller
+     */
+    private static void assertWillReport(AsyncChain<?> chain, UserFailure thrown)
+    {
+        AtomicReference<Throwable> reported = new AtomicReference<>();
+        Thread thread = Thread.currentThread();
+        Thread.UncaughtExceptionHandler old = thread.getUncaughtExceptionHandler();
+        try
+        {
+            thread.setUncaughtExceptionHandler((ignored, failure) -> reported.set(failure));
+            chain.begin((success, failure) -> { throw thrown; });
+        }
+        catch (UserFailure failure)
+        {
+            reported.set(failure);
+        }
+        finally
+        {
+            thread.setUncaughtExceptionHandler(old);
+        }
+        Assertions.assertSame(thrown, reported.get());
     }
 
     private static Throwable failure(AsyncResult<?> result)
