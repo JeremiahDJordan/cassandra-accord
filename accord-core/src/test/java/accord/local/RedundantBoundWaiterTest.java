@@ -64,10 +64,15 @@ import org.assertj.core.api.Assertions;
 
 import static accord.Utils.id;
 import static accord.Utils.writeTxn;
+import static accord.local.RedundantStatus.SomeStatus.GC_BEFORE_AND_LOCALLY_DURABLE;
+import static accord.local.RedundantStatus.SomeStatus.LOCALLY_APPLIED_ONLY;
 import static accord.local.RedundantStatus.SomeStatus.LOG_INCOMPLETE_ONLY;
 import static accord.local.RedundantStatus.SomeStatus.LOG_UNAVAILABLE_ONLY;
+import static accord.local.RedundantStatus.SomeStatus.SHARD_APPLIED_ONLY;
 import static accord.local.RedundantStatus.SomeStatus.UNREADY_ONLY;
 import static accord.primitives.Status.Durability.NotDurable;
+import static accord.primitives.Timestamp.Flag.SHARD_BOUND;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -180,6 +185,49 @@ public class RedundantBoundWaiterTest
                       .describedAs("... but bookkeeping over the same record must not be abandoned")
                       .doesNotThrowAnyException();
         });
+    }
+
+    /**
+     * A sync point after DEP was applied before the rebuild, so DEP was decided. The decision is lost, and must not be taken
+     * for an invalidation.
+     */
+    @Test
+    public void transactionIsNotInvalidatedIfDecisionIsLost()
+    {
+        RedundantBefore applied = RedundantBefore.create(FULL_RANGES, syncPoint(1, 150, Txn.Kind.ExclusiveSyncPoint), LOCALLY_APPLIED_ONLY);
+        assertUndecidedBecomes(SaveStatus.PreAccepted, applied);
+    }
+
+    /**
+     * Once all replicas have applied a later sync point the record isn't needed any more, but it doesn't tell what was decided.
+     */
+    @Test
+    public void transactionIsNotTakenForDecidedIfDecisionIsLost()
+    {
+        RedundantBefore applied = RedundantBefore.create(FULL_RANGES, syncPoint(1, 150, Txn.Kind.ExclusiveSyncPoint), LOCALLY_APPLIED_ONLY);
+        TxnId later = syncPoint(1, 300, Txn.Kind.ExclusiveSyncPoint).addFlag(SHARD_BOUND);
+        for (SomeStatus durable : new SomeStatus[] { SHARD_APPLIED_ONLY, GC_BEFORE_AND_LOCALLY_DURABLE })
+        {
+            assertUndecidedBecomes(SaveStatus.Vestigial, RedundantBefore.create(FULL_RANGES, later, durable));
+            assertUndecidedBecomes(SaveStatus.Vestigial, RedundantBefore.merge(applied, RedundantBefore.create(FULL_RANGES, later, durable)));
+        }
+    }
+
+    private static void assertUndecidedBecomes(SaveStatus expect, RedundantBefore bounds)
+    {
+        for (SomeStatus fault : new SomeStatus[] { LOG_INCOMPLETE_ONLY, LOG_UNAVAILABLE_ONLY })
+        {
+            InMemoryCommandStore.Synchronized store = createStore();
+            install(store, DEP, preAccepted(DEP));
+            inStore(store, ExecutionContext.unsequenced(WAITER, "Bound"), safeStore -> {
+                safeStore.upsertRedundantBefore(RedundantBefore.merge(bounds, RedundantBefore.create(FULL_RANGES, WAITER, fault)));
+            });
+            // as loaded from the journal, and then as found in memory
+            Cleanup cleanup = Cleanup.shouldCleanup(Cleanup.Input.FULL_UNSAFE, preAccepted(DEP), store.unsafeGetRedundantBefore(), DurableBefore.EMPTY);
+            assertEquals(expect, cleanup == Cleanup.NO ? SaveStatus.PreAccepted : cleanup.newStatus, bounds + " " + fault);
+            inStore(store, ExecutionContext.unsequenced(DEP, "Load"), safeStore -> safeStore.unsafeTryGetNoLogFault(DEP));
+            assertEquals(expect, store.commandIfPresent(DEP).value().saveStatus(), bounds + " " + fault);
+        }
     }
 
     // -------- plumbing --------
