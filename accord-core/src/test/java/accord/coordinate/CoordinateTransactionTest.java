@@ -41,6 +41,7 @@ import accord.messages.Callback;
 import accord.messages.Request;
 import accord.primitives.Keys;
 import accord.primitives.Ranges;
+import accord.primitives.Timestamp;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.topology.Shard;
@@ -381,6 +382,22 @@ public class CoordinateTransactionTest
                 assertThrows(ExecutionException.class, () -> getUninterruptibly(chain, 10, TimeUnit.SECONDS));
                 assertEquals(0, sent.get());
             }
+        }
+    }
+
+    @Test
+    void maxConflictIncludesReads() throws Throwable
+    {
+        try (MockCluster cluster = MockCluster.builder().nodes(3).replication(3).build())
+        {
+            Node node = cluster.get(1);
+            Keys keys = keys(10);
+            TxnId writeId = coordinate(node, 100, keys);
+            TxnId readId = new TxnId(writeId.epoch(), writeId.hlc() + 100, 0, Read, Key, node.id());
+            getUninterruptibly(CoordinateTransaction.coordinate(node, readId, new Txn.InMemory(keys, MockStore.read(keys), MockStore.QUERY)));
+
+            Timestamp maxConflict = getUninterruptibly(CoordinateMaxConflict.maxConflict(node, keys));
+            assertTrue(maxConflict.compareTo(readId) >= 0, maxConflict::toString);
         }
     }
 }
