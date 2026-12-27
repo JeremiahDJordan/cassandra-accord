@@ -118,7 +118,8 @@ public class CoordinateMaxConflict extends AbstractCoordinatePreAccept<Timestamp
     {
         // this can be larger than each of them, as callers use the epoch and the hlc as lower bounds
         maxConflict = Timestamp.mergeMax(reply.maxConflict, maxConflict);
-        executionEpoch = Math.max(executionEpoch, reply.latestEpoch);
+        // a replica can know a conflict of an epoch that it hasn't learned of yet
+        executionEpoch = Math.max(executionEpoch, Math.max(reply.latestEpoch, reply.maxConflict.epoch()));
 
         if (tracker.recordSuccess(from) == Success)
             onPreAcceptedOrNewEpoch();

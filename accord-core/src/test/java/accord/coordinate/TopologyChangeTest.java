@@ -28,6 +28,7 @@ import accord.local.StoreParticipants;
 import accord.messages.Await;
 import accord.messages.CheckStatus;
 import accord.messages.Commit;
+import accord.messages.InformDurable;
 import accord.messages.Message;
 import accord.messages.PreAccept;
 import accord.messages.Request;
@@ -460,6 +461,37 @@ public class TopologyChangeTest
                 Timestamp maxConflict = safeStore.commandStore().maxConflict(TxnId.NONE, keys);
                 Assertions.assertTrue(maxConflict.hlc() >= maxApplied.hlc(), maxConflict::toString);
             })), 90);
+        }
+    }
+
+    /**
+     * Only the coordinator of the write knows its epoch, and it doesn't answer
+     */
+    @Test
+    void maxConflictWaitsForItsEpoch() throws Throwable
+    {
+        Range range = range(100, 200);
+        Keys keys = keys(150);
+        Topology topology1 = topology(1, shard(range, idList(1, 2, 3), idSet(1, 2, 3)));
+        Topology topology2 = topology(2, shard(range, idList(1, 2, 3), idSet(1, 2, 3)));
+        try (MockCluster cluster = MockCluster.builder()
+                                              .nodes(3)
+                                              .topology(topology1)
+                                              .setFetchTopology(epoch -> topology2)
+                                              .build())
+        {
+            Node node1 = cluster.get(1), node2 = cluster.get(2);
+            node1.topology().reportTopology(topology2);
+            // this would tell the others of the epoch
+            cluster.networkFilter.addFilter(id(1)::equals, to -> !id(1).equals(to), message -> message instanceof InformDurable);
+            TxnId writeId = new TxnId(2, node1.now(), 0, Write, Key, node1.id());
+            getUninterruptibly(node1.coordinate(writeId, writeTxn(keys)));
+            Assertions.assertEquals(1, node2.epoch());
+
+            cluster.networkFilter.isolate(id(1));
+            Timestamp maxConflict = getUncheckedTimeout(CoordinateMaxConflict.maxConflict(node2, keys.toParticipants()), 10, TimeUnit.SECONDS);
+            Assertions.assertEquals(2, maxConflict.epoch());
+            Assertions.assertEquals(2, node2.epoch());
         }
     }
 }
