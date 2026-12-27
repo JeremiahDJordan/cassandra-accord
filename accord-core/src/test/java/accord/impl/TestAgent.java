@@ -52,6 +52,8 @@ public class TestAgent implements Agent, OwnershipEventListener
 {
     private static final Logger logger = LoggerFactory.getLogger(TestAgent.class);
 
+    public volatile long slowCoordinatorDelaySeconds = 1;
+
     public static class RethrowAgent extends TestAgent implements CoordinatorEventListener
     {
         public RethrowAgent()
@@ -170,7 +172,7 @@ public class TestAgent implements Agent, OwnershipEventListener
     @Override
     public long slowCoordinatorDelay(Node node, SafeCommandStore safeStore, TxnId txnId, TimeUnit units, int attempt)
     {
-        return units.convert(1L, SECONDS);
+        return units.convert(slowCoordinatorDelaySeconds, SECONDS);
     }
 
     @Override
