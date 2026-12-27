@@ -150,7 +150,10 @@ public class PreAccept extends WithUnsynced<ReplyList<PreAccept.PreAcceptReply>>
             case Success:
                 // Either messages are being delivered out of order or the coordinator was interrupted by some recovery coordinator
                 if (command.status().compareTo(Status.PreAccepted) > 0)
+                {
+                    probe("status " + command.saveStatus() + " promised " + command.promised());
                     return PreAcceptNack.INSTANCE;
+                }
 
                 // TODO (expected): special case Deps.NONE here - e.g. as null, or otherwise we should prevent their merge with any others reply
                 //   (to avoid edge cases similar to the one where we used thus vote for earlier epochs, but achieved a valid fast quorum without this vote in latest epoch)
@@ -163,13 +166,23 @@ public class PreAccept extends WithUnsynced<ReplyList<PreAccept.PreAcceptReply>>
                 PreAcceptDepsCalculator calculator = new PreAcceptDepsCalculator(txnId, witnessedAt, participants, node);
                 ReplyList<PreAcceptReply> reply = calculator.calculate(safeStore, minEpoch, true);
                 if (reply == null)
+                {
+                    probe("redundant " + safeStore.redundantBefore().foldl(route, (b, sb) -> sb.append(b).append(';'), new StringBuilder()));
                     return PreAcceptNack.INSTANCE;
+                }
                 return reply;
 
             case Truncated:
             case RejectedBallot:
+                probe(outcome + " status " + command.saveStatus() + " promised " + command.promised());
                 return PreAcceptNack.INSTANCE;
         }
+    }
+
+    private void probe(String why)
+    {
+        if (txnId.isSyncPoint())
+            org.slf4j.LoggerFactory.getLogger("RXPROBE").info("NACK PreAccept {} on {}: {}", txnId, node.id(), why);
     }
 
     @Override
