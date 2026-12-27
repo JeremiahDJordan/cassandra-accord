@@ -633,9 +633,8 @@ public class ExecuteTxn extends ReadCoordinator<Result, ReadReply>
         @Override
         protected CommitOrReadNack refuseInternal(SafeCommandStore safeStore)
         {
-            if (isPrivilegedVoteCommitting)
-                throw new LogFaultException();
-            return super.refuseInternal(safeStore);
+            // we haven't committed, and we count our own reply towards a stable quorum, even if its ranges are unavailable
+            throw new LogFaultException();
         }
 
         @Override
