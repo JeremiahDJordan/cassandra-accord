@@ -260,6 +260,8 @@ class Bootstrap
             case LOG_INCOMPLETE:
             case LOG_CORRUPTED:
                 commandStore.unsafeRefuseRequests(safeStore, all);
+                // we may have voted for any earlier transaction, also for one that no other replica knows yet
+                minHlc = Math.max(minHlc, node.uniqueNow());
                 refusing.trySuccess(null);
             case CATCHUP:
                 safeStore.markUnsafeToRead(all);
