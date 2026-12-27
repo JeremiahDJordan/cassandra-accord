@@ -99,6 +99,7 @@ public class TestAgent implements Agent, OwnershipEventListener
         }
     }
 
+    public volatile long durabilityRetryDelayMillis = MINUTES.toMillis(1);
     final TimeService clock;
     public TestAgent()
     {
@@ -196,7 +197,7 @@ public class TestAgent implements Agent, OwnershipEventListener
     @Override
     public long retrySyncPointDelay(Node node, int attempt, TimeUnit units)
     {
-        return units.convert(1L, MINUTES);
+        return units.convert(durabilityRetryDelayMillis, TimeUnit.MILLISECONDS);
     }
 
     @Override
@@ -208,7 +209,7 @@ public class TestAgent implements Agent, OwnershipEventListener
     @Override
     public long retryDurabilityDelay(Node node, int attempt, TimeUnit units)
     {
-        return units.convert(1L, MINUTES);
+        return units.convert(durabilityRetryDelayMillis, TimeUnit.MILLISECONDS);
     }
 
     @Override
