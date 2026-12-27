@@ -79,8 +79,10 @@ public class ShardDurabilitySplitsTest
     public void rangesGrowAgainAfterTimeouts() throws Exception
     {
         List<Integer> sizes = sync(4, (i, size) -> i < 2 ? Outcome.TIMEOUT : Outcome.SUCCESS);
-        Assertions.assertEquals(Arrays.asList(800, 400, 200), sizes.subList(0, 3), sizes::toString);
+        // one in the background, and then the whole range for the first request
+        Assertions.assertEquals(Arrays.asList(800, 6400, 400), sizes.subList(0, 3), sizes::toString);
         Assertions.assertTrue(sizes.lastIndexOf(800) > 0, sizes::toString);
+        Assertions.assertTrue(sizes.lastIndexOf(6400) > 1, sizes::toString);
     }
 
     @Test
@@ -95,8 +97,8 @@ public class ShardDurabilitySplitsTest
             timeouts.incrementAndGet();
             return Outcome.TIMEOUT;
         });
-        // three until the size is found, and then one for each time that larger ranges are tried
-        Assertions.assertTrue(timeouts.get() > 3 && timeouts.get() <= 3 + requests, () -> timeouts + " timeouts: " + sizes);
+        // four until the size is found, one of them for the whole range, and then one for each time that larger ranges are tried
+        Assertions.assertTrue(timeouts.get() > 4 && timeouts.get() <= 4 + requests, () -> timeouts + " timeouts: " + sizes);
     }
 
     @Test
@@ -104,8 +106,8 @@ public class ShardDurabilitySplitsTest
     {
         for (Outcome collision : new Outcome[] { Outcome.PREEMPTED, Outcome.REJECTED })
         {
-            List<Integer> sizes = sync(1, (i, size) -> i % 2 == 0 ? collision : Outcome.SUCCESS);
-            Assertions.assertEquals(Collections.nCopies(sizes.size(), 800), sizes, collision::toString);
+            List<Integer> sizes = sync(1, (i, size) -> i < 2 ? collision : Outcome.SUCCESS);
+            Assertions.assertEquals(Arrays.asList(800, 6400, 6400), sizes.subList(0, 3), collision::toString);
         }
     }
 
