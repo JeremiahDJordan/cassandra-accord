@@ -310,10 +310,14 @@ public class CoordinateTransactionTest
     {
         TxnId txnId = node.nextTxnIdWithDefaultFlags(keys, Write, Key);
         txnId = new TxnId(txnId.epoch(), txnId.hlc() + clock, 0, Write, Key, txnId.node);
-        Txn txn = writeTxn(keys);
-        Result result = getUninterruptibly(CoordinateTransaction.coordinate(node, txnId, txn));
-        assertEquals(MockStore.RESULT, result);
+        coordinate(node, txnId, keys);
         return txnId;
+    }
+
+    private void coordinate(Node node, TxnId txnId, Keys keys) throws Throwable
+    {
+        Result result = getUninterruptibly(CoordinateTransaction.coordinate(node, txnId, writeTxn(keys)));
+        assertEquals(MockStore.RESULT, result);
     }
 
     @Test
@@ -324,9 +328,14 @@ public class CoordinateTransactionTest
             Node node = cluster.get(1);
             assertNotNull(node);
 
-            TxnId txnId1 = coordinate(node, 100, keys(50, 350, 550));
-            TxnId txnId2 = coordinate(node, 150, keys(250, 350, 450));
-            TxnId txnId3 = coordinate(node, 125, keys(50, 60, 70, 80, 350, 550));
+            Keys first = keys(50, 350, 550);
+            Keys second = keys(250, 350, 450);
+            Keys third = keys(50, 60, 70, 80, 350, 550);
+            coordinate(node, node.nextTxnIdWithDefaultFlags(first, Write, Key), first);
+            // Coordinate the last two transactions out of timestamp order.
+            TxnId earlier = node.nextTxnIdWithDefaultFlags(third, Write, Key);
+            coordinate(node, node.nextTxnIdWithDefaultFlags(second, Write, Key), second);
+            coordinate(node, earlier, third);
         }
     }
 
