@@ -157,7 +157,7 @@ class Bootstrap
             for (Map.Entry<TxnId, Ranges> e : ready.rangesByTxnId().entrySet())
             {
                 TxnId bound = e.getKey();
-                results.add(commandStore.markSafeToRead(bound, TxnId.max(bound, safeToReadAt), ranges));
+                results.add(commandStore.markSafeToRead(bound, Timestamp.mergeMax(bound, safeToReadAt), ranges));
             }
             return AsyncResults.reduce(results, Reduce.toNull());
         }

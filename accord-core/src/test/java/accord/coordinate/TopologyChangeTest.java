@@ -19,6 +19,7 @@
 package accord.coordinate;
 
 import accord.impl.mock.MockCluster;
+import accord.impl.mock.MockStore;
 import accord.impl.mock.MockTopologyService;
 import accord.local.Command;
 import accord.local.Node;
@@ -309,6 +310,34 @@ public class TopologyChangeTest
                 Timestamp executeAt = safeStore.ifInitialised(laterId).current().executeAt();
                 Assertions.assertTrue(executeAt.compareTo(writeId) > 0, executeAt::toString);
             }));
+        }
+    }
+
+    /**
+     * The sync point of a bootstrap is in a later epoch than the data it fetches, but can have a lower hlc
+     */
+    @Test
+    void bootstrapKeepsHlcOfEarlierEpoch() throws Throwable
+    {
+        Range range = range(100, 200);
+        Keys keys = keys(150);
+        Topology topology1 = topology(1, shard(range, idList(1, 2, 3), idSet(1, 2, 3)));
+        Topology topology2 = topology(2, shard(range, idList(2, 3, 4), idSet(2, 3, 4)));
+        try (MockCluster cluster = MockCluster.builder()
+                                              .nodes(4)
+                                              .topology(topology1)
+                                              .setFetchTopology(epoch -> topology2)
+                                              .build())
+        {
+            Node node4 = cluster.get(4);
+            Timestamp maxApplied = Timestamp.fromValues(1, node4.now() + 1_000_000, id(2));
+            ((MockStore) node4.commandStores().dataStore()).maxApplied = maxApplied;
+            cluster.nodes(1, 2, 3, 4).forEach(node -> node.topology().reportTopology(topology2));
+            // a sync point that collides with another one is tried again after a minute
+            spinUntilSuccess(() -> getUninterruptibly(node4.commandStores().forEach("Test", TxnId.NONE, keys.toParticipants(), 2, 2, safeStore -> {
+                Timestamp maxConflict = safeStore.commandStore().maxConflict(TxnId.NONE, keys);
+                Assertions.assertTrue(maxConflict.hlc() >= maxApplied.hlc(), maxConflict::toString);
+            })), 90);
         }
     }
 }

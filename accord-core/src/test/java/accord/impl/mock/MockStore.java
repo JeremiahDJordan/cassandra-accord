@@ -151,10 +151,13 @@ public class MockStore implements DataStore
         @Override public void abort(Ranges abort) { }
     }
 
+    // the latest transaction that the source of a fetch reports as applied
+    public volatile Timestamp maxApplied = Timestamp.NONE;
+
     @Override
     public FetchResult image(Node node, SafeCommandStore safeStore, Ranges ranges, TxnId atLeast, SortedArrayList<Node.Id> readable, FetchRanges callback)
     {
-        callback.starting(ranges).started(Timestamp.NONE);
+        callback.starting(ranges).started(maxApplied);
         callback.fetched(ranges);
         return new ImmediateFetchFuture(ranges);
     }
