@@ -29,6 +29,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongFunction;
 import java.util.stream.IntStream;
 
 import javax.annotation.Nullable;
@@ -38,6 +41,7 @@ import com.google.common.collect.Iterators;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import accord.Utils;
 import accord.api.MessageSink;
 import accord.burn.TopologyUpdates;
 import accord.impl.AbstractAsyncExecutor;
@@ -55,8 +59,10 @@ import accord.utils.AccordGens;
 import accord.utils.Gen;
 import accord.utils.Gens;
 import accord.utils.RandomSource;
+import accord.utils.ThreadPoolScheduler;
 
 import accord.utils.SortedArrays.SortedArrayList;
+import accord.utils.async.AsyncResults;
 import org.agrona.collections.Long2ObjectHashMap;
 
 import static accord.Utils.createNode;
@@ -657,6 +663,75 @@ public class TopologyManagerTest
             }
             return true;
         }
+    }
+
+    /**
+     * Each missing epoch is retried, but if the peers have retired them, this is only reported once per interval for all
+     */
+    @Test
+    void retiredEpochsAreReportedOncePerInterval()
+    {
+        MockCluster.Clock time = new MockCluster.Clock(0);
+        AtomicInteger fetches = new AtomicInteger();
+        AtomicInteger reports = new AtomicInteger();
+        ThreadPoolScheduler scheduler = fetchMissingEpochs(time, epoch -> new TopologyRetiredException(epoch, 101), fetches, reports);
+        try
+        {
+            Utils.spinUntilSuccess(() -> org.assertj.core.api.Assertions.assertThat(fetches.get()).isGreaterThan(200));
+            org.assertj.core.api.Assertions.assertThat(reports.get()).isEqualTo(1);
+
+            time.increment(TimeUnit.MINUTES.toMillis(2));
+            Utils.spinUntilSuccess(() -> org.assertj.core.api.Assertions.assertThat(reports.get()).isEqualTo(2));
+        }
+        finally
+        {
+            scheduler.stop();
+        }
+    }
+
+    @Test
+    void otherFailuresToFetchAreAlwaysReported()
+    {
+        AtomicInteger fetches = new AtomicInteger();
+        AtomicInteger reports = new AtomicInteger();
+        ThreadPoolScheduler scheduler = fetchMissingEpochs(new MockCluster.Clock(0), epoch -> new RuntimeException(), fetches, reports);
+        try
+        {
+            Utils.spinUntilSuccess(() -> org.assertj.core.api.Assertions.assertThat(reports.get()).isGreaterThan(200));
+        }
+        finally
+        {
+            scheduler.stop();
+        }
+    }
+
+    /**
+     * @return the scheduler of the retries, which go on until it is stopped
+     */
+    private static ThreadPoolScheduler fetchMissingEpochs(MockCluster.Clock time, LongFunction<Throwable> failure, AtomicInteger fetches, AtomicInteger reports)
+    {
+        TestAgent agent = new TestAgent(time)
+        {
+            @Override
+            public void onException(Throwable t, String context)
+            {
+                reports.incrementAndGet();
+            }
+
+            @Override
+            public long retryTopologyDelay(Node node, int attempt, TimeUnit units)
+            {
+                return units.convert(1L, TimeUnit.MILLISECONDS);
+            }
+        };
+        Node node = createNode(ID, Topology.EMPTY, new MessageSink.NoOpSink(), time, agent);
+        TopologyManager tm = new TopologyManager(SUPPLIER, node, epoch -> {
+            fetches.incrementAndGet();
+            return AsyncResults.failure(failure.apply(epoch));
+        }, time, new DefaultTimeouts(time, Runnable::run));
+        tm.reportTopology(topology(1, shard(range(0, 100), idList(1, 2, 3), idSet(1, 2, 3))));
+        tm.await(100, null);
+        return (ThreadPoolScheduler) node.scheduler();
     }
 
     private static TopologyManager createTopologyManager()
