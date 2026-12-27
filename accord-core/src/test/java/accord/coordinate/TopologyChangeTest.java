@@ -18,14 +18,18 @@
 
 package accord.coordinate;
 
+import accord.impl.TestAgent;
 import accord.impl.mock.MockCluster;
 import accord.impl.mock.MockTopologyService;
+import accord.local.BootstrapReason;
 import accord.local.Command;
 import accord.local.Node;
 import accord.local.StoreParticipants;
+import accord.messages.GetMaxConflict;
 import accord.messages.Message;
 import accord.messages.PreAccept;
 import accord.primitives.*;
+import accord.topology.EpochReady;
 import accord.topology.Topology;
 import accord.utils.async.AsyncChain;
 import accord.utils.async.AsyncChainUtils;
@@ -35,9 +39,12 @@ import com.google.common.base.Predicates;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.function.LongFunction;
 
 import static accord.Utils.*;
@@ -231,6 +238,73 @@ public class TopologyChangeTest
                 Throwable cause = e.getCause();
                 Assertions.assertTrue(cause instanceof Invalidated || cause instanceof Preempted, "Expected failure to be txn invalidation");
             }
+        }
+    }
+
+    @Test
+    void bootstrapGoesOnWithoutRemovedRange() throws Throwable
+    {
+        Range kept = range(100, 200), removed = range(200, 300);
+        assertBootstrapCompletes(kept, removed, topology(3, shard(kept, idList(2, 3, 4), idSet(2, 3, 4))));
+    }
+
+    @Test
+    void bootstrapCompletesIfAllRangesAreRemoved() throws Throwable
+    {
+        assertBootstrapCompletes(range(100, 200), range(200, 300), topology(3, shard(range(300, 400), idList(1, 2, 3), idSet(1, 2, 3))));
+    }
+
+    @Test
+    void rebootstrapCompletesIfAllRangesAreRemoved() throws Throwable
+    {
+        Topology topology1 = topology(1, shard(range(100, 200), idList(2, 3, 4), idSet(2, 3, 4)));
+        Topology topology2 = topology(2, shard(range(300, 400), idList(1, 2, 3), idSet(1, 2, 3)));
+        assertBootstrapCompletes(topology1, cluster -> cluster.get(4).commandStores().rebootstrap(cluster.get(4), BootstrapReason.LOG_INCOMPLETE), topology2);
+    }
+
+    /**
+     * Node 4 gains the ranges
+     */
+    private static void assertBootstrapCompletes(Range range1, Range range2, Topology topology3) throws Throwable
+    {
+        Topology topology1 = topology(1, shard(range1, idList(1, 2, 3), idSet(1, 2, 3)), shard(range2, idList(1, 2, 3), idSet(1, 2, 3)));
+        Topology topology2 = topology(2, shard(range1, idList(2, 3, 4), idSet(2, 3, 4)), shard(range2, idList(2, 3, 4), idSet(2, 3, 4)));
+        assertBootstrapCompletes(topology1, cluster -> {
+            cluster.forEach(node -> node.topology().reportTopology(topology2));
+            Node node4 = cluster.get(4);
+            getUncheckedTimeout(node4.topology().await(2, null), 5, TimeUnit.SECONDS);
+            return ((MockTopologyService) node4.topology().topologyService()).ackFor(2);
+        }, topology3);
+    }
+
+    /**
+     * The topology changes before the replicas answer node 4's question for the max conflict
+     */
+    private static void assertBootstrapCompletes(Topology initial, Function<MockCluster, EpochReady> bootstrap, Topology next) throws Throwable
+    {
+        CountDownLatch failed = new CountDownLatch(1);
+        try (MockCluster cluster = MockCluster.builder()
+                                              .nodes(4)
+                                              .topology(initial)
+                                              .agent(time -> new TestAgent(time)
+                                              {
+                                                  @Override
+                                                  public void onFailedBootstrap(int attempt, String phase, Ranges ranges, Runnable retry, Runnable fail, Throwable failure)
+                                                  {
+                                                      failed.countDown();
+                                                      CompletableFuture.delayedExecutor(100, TimeUnit.MILLISECONDS).execute(retry);
+                                                  }
+                                              })
+                                              .build())
+        {
+            cluster.networkFilter.addFilter(id(4)::equals, Predicates.alwaysTrue(), message -> message instanceof GetMaxConflict);
+            EpochReady ready = bootstrap.apply(cluster);
+            Assertions.assertTrue(failed.await(10, TimeUnit.SECONDS));
+
+            cluster.forEach(node -> node.topology().reportTopology(next));
+            cluster.networkFilter.clear();
+            getUncheckedTimeout(ready.coordinate, 20, TimeUnit.SECONDS);
+            getUncheckedTimeout(ready.reads, 20, TimeUnit.SECONDS);
         }
     }
 
