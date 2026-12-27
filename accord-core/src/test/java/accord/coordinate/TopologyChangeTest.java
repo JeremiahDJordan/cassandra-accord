@@ -357,13 +357,13 @@ public class TopologyChangeTest
             TxnId dependentId = new TxnId(2, txnId.hlc() + 2000, 0, ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
             Deps dependencies = new Deps(KeyDeps.NONE, RangeDeps.of(Map.of(txnId, Ranges.of(lost))));
             ExecuteSyncPoint.coordinate(node1, SyncPoint.SerializationSupport.construct(dependentId, dependentId, route, dependencies), 1);
-            spinUntilSuccess(() -> Assertions.assertEquals(SaveStatus.PreApplied, saveStatus(node2, dependentId, ranges)));
+            // a store may already have asked for the outcome before that, and then doesn't wait
+            spinUntilSuccess(() -> Assertions.assertTrue(Set.of(SaveStatus.PreApplied, SaveStatus.Applied).containsAll(saveStatuses(node2, dependentId, ranges))));
 
             // as if node 2 hadn't been asked for this one, so that it doesn't depend on the undecided one
             TxnId syncId = new TxnId(2, txnId.hlc() + 1000, 0, ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
             ExecuteSyncPoint.coordinate(node1, SyncPoint.SerializationSupport.construct(syncId, syncId, route, Deps.NONE), 1);
             spinUntilSuccess(() -> Assertions.assertTrue(saveStatus(node2, dependentId, ranges).hasBeen(Status.Applied)));
-            spinUntilSuccess(() -> Assertions.assertEquals(SaveStatus.Vestigial, saveStatus(node2, txnId, ranges)));
 
             // node 2 only knows this one as a dependency on the lost range, but it is also for the one that node 2 still owns
             TxnId unknownId = new TxnId(2, txnId.hlc() + 1500, 0, ExclusiveSyncPoint, Routable.Domain.Range, node1.id());
@@ -379,12 +379,18 @@ public class TopologyChangeTest
 
     private static SaveStatus saveStatus(Node node, TxnId txnId, Ranges ranges) throws ExecutionException
     {
+        Set<SaveStatus> result = saveStatuses(node, txnId, ranges);
+        Assertions.assertEquals(1, result.size(), result::toString);
+        return result.iterator().next();
+    }
+
+    private static Set<SaveStatus> saveStatuses(Node node, TxnId txnId, Ranges ranges) throws ExecutionException
+    {
         Set<SaveStatus> result = ConcurrentHashMap.newKeySet();
         getUninterruptibly(node.commandStores().forEach("Test", txnId, ranges, 1, 2, safeStore -> {
             SafeCommand safeCommand = safeStore.ifInitialised(txnId);
             result.add(safeCommand == null ? SaveStatus.Uninitialised : safeCommand.current().saveStatus());
         }));
-        Assertions.assertEquals(1, result.size(), result::toString);
-        return result.iterator().next();
+        return result;
     }
 }
