@@ -187,7 +187,7 @@ public class GlobalDurability
         long nowMicros = node.elapsed(MICROSECONDS);
         try
         {
-            if (currentGlobalTopology == null || currentGlobalTopology.isEmpty())
+            if (!hasTurn())
                 return;
 
             startGlobalSync();
@@ -260,6 +260,12 @@ public class GlobalDurability
         globalIndex = ids.indexOf(node.id());
     }
 
+    // a node that isn't in the topology has no turn, but can join it later
+    private synchronized boolean hasTurn()
+    {
+        return currentGlobalTopology != null && globalIndex >= 0;
+    }
+
     /**
      * Based on the current elapsed time (simulated or otherwise) calculate the wait time in microseconds until the next turn of this
      * node for some activity with a target gap between nodes doing the activity.
@@ -271,9 +277,9 @@ public class GlobalDurability
      * It's assumed it is fine if nodes overlap or reorder or skip for whatever activity we are picking turns for as long as it is approximately
      * the right pacing.
      */
-    private long computeNextGlobalSyncTime(long nowMicros)
+    private synchronized long computeNextGlobalSyncTime(long nowMicros)
     {
-        if (currentGlobalTopology == null || currentGlobalTopology.nodes().isEmpty())
+        if (!hasTurn())
             return nowMicros + globalCycleTimeMicros;
 
         // How long it takes for all nodes to go once
