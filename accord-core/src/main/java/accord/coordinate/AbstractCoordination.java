@@ -274,13 +274,25 @@ public abstract class AbstractCoordination<P extends Participants<?>, Result, Re
         });
     }
 
-    // this is a special case, where the request is expected to reply, responding to the existing callback
-    // but for local requests, there is no registered callback, the reply is direct to the reply context, so we need to supply it again
+    // the node only replies to the new request, so we wait for that instead of the one we sent before
     void recontact(Node.Id to, Request send)
     {
-        node.maybeTraceRemote(to, send, tracing);
         if (permitLocalDelivery()) Invariants.expect(!to.equals(node.id())); // we should never have to recontact ourselves, and callbacks/timeouts will not work correctly if we do
-        node.send(to, send, tracing);
+        int i = nodes.find(to);
+        Cancellable prev = (Cancellable) replyState[i];
+        replyState[i] = null;
+        if (prev != null)
+            prev.cancel();
+
+        unsafeToReply = true;
+        try
+        {
+            replyState[i] = node.send(to, send, executor, this, tracing);
+        }
+        finally
+        {
+            unsafeToReply = false;
+        }
     }
 
     @Override
@@ -366,8 +378,9 @@ public abstract class AbstractCoordination<P extends Participants<?>, Result, Re
 
         if (isFinal)
         {
-            boolean expecting = expectingReply.unset(fromIndex);
-            Invariants.require(expecting, "%s", this);
+            // recontact can't cancel a failure that is already queued, so the node may be counted as failed when it replies
+            if (!expectingReply.unset(fromIndex))
+                return -1;
             replyState[fromIndex] = null;
         }
         else if (!expectingReply.get(fromIndex))
