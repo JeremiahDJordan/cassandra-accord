@@ -18,6 +18,8 @@
 
 package accord.coordinate;
 
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.function.BiConsumer;
 
@@ -25,6 +27,7 @@ import org.junit.jupiter.api.Test;
 
 import accord.api.LocalListeners;
 import accord.api.Result;
+import accord.impl.TestAgent;
 import accord.impl.mock.MockCluster;
 import accord.impl.mock.MockStore;
 import accord.local.Node;
@@ -38,6 +41,7 @@ import accord.primitives.TxnId;
 import static accord.Utils.id;
 import static accord.Utils.ids;
 import static accord.Utils.ranges;
+import static accord.Utils.spinUntilSuccess;
 import static accord.Utils.writeTxn;
 import static accord.impl.IntKey.keys;
 import static accord.impl.IntKey.range;
@@ -217,5 +221,24 @@ public class CoordinateTransactionTest
             listener.accept(safeStore, command);
             return true;
         };
+    }
+
+    @Test
+    void failureOfCallbackIsReported() throws Throwable
+    {
+        List<Throwable> failures = new CopyOnWriteArrayList<>();
+        try (MockCluster cluster = MockCluster.builder().nodes(3).replication(3).agent(time -> new TestAgent(time)
+        {
+            @Override
+            public void onException(Throwable t)
+            {
+                failures.add(t);
+            }
+        }).build())
+        {
+            RuntimeException failure = new RuntimeException("expected");
+            CoordinateMaxConflict.maxConflict(cluster.get(1), keys(10), (success, fail) -> { throw failure; });
+            spinUntilSuccess(() -> assertTrue(failures.contains(failure), failures::toString));
+        }
     }
 }
