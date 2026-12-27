@@ -259,6 +259,8 @@ public class ExecuteTxn extends ReadCoordinator<Result, ReadReply>
         {
             // we can't safely take the fast path via PRIVILEGED_COORDINATOR optimisation if we aren't permitted to execute locally,
             // so we take the MEDIUM or SLOW path
+            setDone();
+            stable.setDone();
             adapter().propose(node, executor, null, route, txnId.hasMediumPath() ? Accept.Kind.MEDIUM : Accept.Kind.SLOW,
                               Ballot.ZERO, txnId, txn, executeAt, stableDeps, takeCallback());
         }
@@ -266,13 +268,6 @@ public class ExecuteTxn extends ReadCoordinator<Result, ReadReply>
         {
             super.startOnceInitialised();
         }
-    }
-
-    // without a read, the reply only says that the replica could execute the transaction, and which hlc it requires
-    @Override
-    protected boolean needsData()
-    {
-        return !txn.read().keys().isEmpty();
     }
 
     @Override

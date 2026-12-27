@@ -226,7 +226,7 @@ public abstract class ReadTracker extends AbstractTracker<ReadTracker.ReadShardT
     protected final IntHashSet inflight; // TODO (expected): SortedArraySet (or create an equivalent hash variant)
     protected final List<Id> candidates; // TODO (easy, efficiency): use Agrona's IntArrayList
     private IntHashSet slow;
-    private IntHashSet unreadable; // candidates that we only ask once no other replica can answer
+    private IntHashSet unreadable; // candidates that we only ask once no other replica is left to ask
     protected int waitingOnData;
     protected boolean waitingOnSelf;
 
