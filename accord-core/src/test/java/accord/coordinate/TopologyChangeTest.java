@@ -385,7 +385,8 @@ public class TopologyChangeTest
                     safeStore.progressLog().waiting(HasDecidedExecuteAt, safeStore, safeCommand, null, local, null);
                 }));
             }
-            spinUntilSuccess(() -> Assertions.assertEquals(SaveStatus.Vestigial, saveStatus(node2, txnId, ranges)));
+            // a store may already have asked for the outcome before that, and then knows it
+            spinUntilSuccess(() -> Assertions.assertTrue(Set.of(SaveStatus.Vestigial, SaveStatus.Invalidated).containsAll(saveStatuses(node2, txnId, ranges))));
             Thread.sleep(2000);
             Assertions.assertEquals(SaveStatus.NotDefined, saveStatus(node2, unknownId, ranges));
         }
@@ -393,13 +394,19 @@ public class TopologyChangeTest
 
     private static SaveStatus saveStatus(Node node, TxnId txnId, Ranges ranges) throws ExecutionException
     {
+        Set<SaveStatus> result = saveStatuses(node, txnId, ranges);
+        Assertions.assertEquals(1, result.size(), result::toString);
+        return result.iterator().next();
+    }
+
+    private static Set<SaveStatus> saveStatuses(Node node, TxnId txnId, Ranges ranges) throws ExecutionException
+    {
         Set<SaveStatus> result = ConcurrentHashMap.newKeySet();
         getUninterruptibly(node.commandStores().forEach("Test", txnId, ranges, 1, 2, safeStore -> {
             SafeCommand safeCommand = safeStore.ifInitialised(txnId);
             result.add(safeCommand == null ? SaveStatus.Uninitialised : safeCommand.current().saveStatus());
         }));
-        Assertions.assertEquals(1, result.size(), result::toString);
-        return result.iterator().next();
+        return result;
     }
 
     /**
