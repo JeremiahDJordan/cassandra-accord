@@ -72,6 +72,8 @@ import static accord.primitives.Routables.Slice.Minimal;
 public class TopologyManager
 {
     private static final Logger logger = LoggerFactory.getLogger(TopologyManager.class);
+    // many epochs can be pending, and each of them is retried
+    private static final long LOG_FETCH_FAILURES_INTERVAL_SECONDS = 60;
     private static final PendingEpoch SUCCESS;
 
     static
@@ -90,6 +92,7 @@ public class TopologyManager
     final Timeouts timeouts;
     private volatile ActiveEpochs active;
     private final PendingEpochs pending;
+    private long logFetchFailuresAt = Long.MIN_VALUE;
     private final CopyOnWriteArrayList<TopologyListener> listeners = new CopyOnWriteArrayList<>();
 
     public TopologyManager(TopologySorter.Supplier sorter, Node node, TopologyService topologyService, TimeService time, Timeouts timeouts)
@@ -583,12 +586,32 @@ public class TopologyManager
                         return;
                     }
                 }
-                logger.warn("Failed to fetch epoch {}. Retrying.", pending.epoch, fail);
-                node.agent().onException(fail, "Fetch epoch " + pending.epoch);
+                onFetchFailure(pending, fail);
                 long retryInMicros = node.agent().retryTopologyDelay(node, 1 + ++pending.fetchAttempts, TimeUnit.MICROSECONDS);
                 node.scheduler().once(() -> fetch(pending), retryInMicros, TimeUnit.MICROSECONDS);
             }
         });
+    }
+
+    private void onFetchFailure(PendingEpoch failed, Throwable fail)
+    {
+        long minEpoch, maxEpoch;
+        boolean log;
+        synchronized (this)
+        {
+            long now = time.elapsed(TimeUnit.SECONDS);
+            log = now >= logFetchFailuresAt;
+            if (log)
+                logFetchFailuresAt = now + LOG_FETCH_FAILURES_INTERVAL_SECONDS;
+            minEpoch = pending.minEpoch();
+            maxEpoch = pending.maxEpoch();
+        }
+        if (log)
+            logger.warn("Failed to fetch epoch {}. Retrying; epochs {} to {} are pending. Further failures are only logged once every {}s.",
+                        failed.epoch, minEpoch, maxEpoch, LOG_FETCH_FAILURES_INTERVAL_SECONDS, fail);
+        // an epoch that all peers have retired fails at every attempt
+        if (log || !(fail instanceof TopologyRetiredException))
+            node.agent().onException(fail, "Fetch epoch " + failed.epoch);
     }
 
     @VisibleForImplementation
