@@ -514,6 +514,11 @@ public class Timestamp implements Comparable<Timestamp>, EpochSupplier
         return a == null ? b : b == null ? a : max(a, b);
     }
 
+    public static Timestamp nonNullOrMergeMax(Timestamp a, Timestamp b)
+    {
+        return a == null ? b : b == null ? a : mergeMax(a, b);
+    }
+
     public static <T extends Timestamp> T nonNullOrMin(T a, T b)
     {
         return a == null ? b : b == null ? a : min(a, b);
