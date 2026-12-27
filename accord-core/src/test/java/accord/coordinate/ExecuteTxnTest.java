@@ -32,8 +32,10 @@ import accord.api.TopologySorter;
 import accord.coordinate.ExecuteFlag.CoordinationFlags;
 import accord.impl.mock.MockCluster;
 import accord.impl.mock.MockStore;
+import accord.impl.mock.Network;
 import accord.local.Node;
 import accord.local.Node.Id;
+import accord.messages.PreAccept;
 import accord.primitives.Ballot;
 import accord.primitives.Deps;
 import accord.primitives.FullRoute;
@@ -95,7 +97,12 @@ public class ExecuteTxnTest
             Node node = cluster.get(1);
             TxnId next = node.nextTxnIdWithDefaultFlags(KEYS, Write, Key);
             TxnId txnId = new TxnId(next.epoch(), next.hlc(), PrivilegedCoordinatorWithDeps.bits, Write, Key, next.node);
-            execute(node, ExecutePath.FAST, Ballot.ZERO, txnId, writeTxn(KEYS));
+            Txn txn = writeTxn(KEYS);
+            FullRoute<?> route = node.computeRoute(txnId, KEYS);
+            Topologies topologies = node.topology().active().withUnsyncedEpochs(route, txnId, txnId);
+            for (Id to : topologies.nodes())
+                cluster.get(to).receive(new PreAccept(to, topologies, txnId, txn, null, false, route), node.id(), Network.replyCtxFor(-1));
+            execute(node, ExecutePath.FAST, Ballot.ZERO, txnId, txn);
 
             List<Coordination> coordinations = new ArrayList<>();
             node.coordinations().forEach(txnId, coordinations::add);
