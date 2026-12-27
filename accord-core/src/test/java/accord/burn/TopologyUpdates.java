@@ -27,16 +27,28 @@ import accord.utils.MessageTask;
 import org.agrona.collections.Long2ObjectHashMap;
 
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 
 public class TopologyUpdates
 {
     private final Long2ObjectHashMap<Map<Node.Id, Ranges>> pendingSyncTopologies = new Long2ObjectHashMap<>();
 
     Function<Node.Id, AsyncExecutor> executors;
+    private LongSupplier noticeDelayMillis = () -> 0;
+
     public TopologyUpdates(Function<Node.Id, AsyncExecutor> executors)
     {
         this.executors = executors;
+    }
+
+    /**
+     * Let each node learn of a new topology at a different time
+     */
+    public void delayNotices(LongSupplier delayMillis)
+    {
+        this.noticeDelayMillis = delayMillis;
     }
 
     public synchronized MessageTask notify(Node originator, Topology prev, Topology update)
@@ -52,8 +64,13 @@ public class TopologyUpdates
         pendingSyncTopologies.put(update.epoch(), nodeToNewRanges);
         return MessageTask.begin(originator, nodes, executors.apply(originator.id()), "TopologyNotify:" + update.epoch(), (node, from, onDone) -> {
             // used to callback with both false and true, but reports anyway... not clear what intention was, so just reporting success
-            node.topology().reportTopology(update);
-            onDone.accept(true);
+            Runnable report = () -> {
+                node.topology().reportTopology(update);
+                onDone.accept(true);
+            };
+            long delayMillis = noticeDelayMillis.getAsLong();
+            if (delayMillis == 0) report.run();
+            else node.scheduler().once(report, delayMillis, TimeUnit.MILLISECONDS);
         });
     }
 
