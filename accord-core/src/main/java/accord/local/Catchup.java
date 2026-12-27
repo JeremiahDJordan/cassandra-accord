@@ -147,7 +147,7 @@ public class Catchup
             long timeoutMicros = Math.max(1, units.toMicros(deadline) - node.elapsed(MICROSECONDS));
             logger.info("{}: catching-up {} by agreeing a new sync point", commandStore, ranges);
             return node.durability()
-                       .sync("Catchup " + commandStore, null, min, ranges, SyncLocal.Self, SyncRemote.NoRemote, UnknownReadable, timeoutMicros, MICROSECONDS)
+                       .sync("Catchup " + commandStore, null, TxnId.NONE, ranges, SyncLocal.Self, SyncRemote.NoRemote, UnknownReadable, timeoutMicros, MICROSECONDS)
                        .chain()
                        .map(ignore -> {
                            logger.info("{}: caught-up {}", commandStore, ranges);
