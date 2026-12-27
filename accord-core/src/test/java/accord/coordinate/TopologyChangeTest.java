@@ -27,6 +27,7 @@ import accord.local.Command;
 import accord.local.Node;
 import accord.local.SafeCommand;
 import accord.local.StoreParticipants;
+import accord.messages.Apply;
 import accord.messages.Await;
 import accord.messages.CheckStatus;
 import accord.messages.Commit;
@@ -99,39 +100,45 @@ public class TopologyChangeTest
                 Assertions.assertTrue(command.partialDeps().isEmpty());
             }));
 
-            cluster.nodes(4).forEach(node -> {
-                try
+            // A visibility sync point can carry the dependency on the first write.
+            Set<TxnId> witnesses = ConcurrentHashMap.newKeySet();
+            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), Predicates.alwaysTrue(), message -> {
+                if (message instanceof Apply)
                 {
-                    getUninterruptibly(node.topology().await(2, null));
-                    MockTopologyService topologyService = (MockTopologyService) node.topology().topologyService();
-                    getUninterruptibly(topologyService.ackFor(topology2.epoch()).coordinate);
+                    Apply apply = (Apply) message;
+                    if (apply.txnId.is(Txn.Kind.VisibilitySyncPoint) && apply.deps().contains(txnId1))
+                        witnesses.add(apply.txnId);
                 }
-                catch (ExecutionException e)
-                {
-                    throw new AssertionError(e);
-                }
+                return false;
             });
 
+            for (Node node : cluster.nodes(4, 5))
+            {
+                getUninterruptibly(node.topology().await(2, null), 2, TimeUnit.MINUTES);
+                getUninterruptibly(node.topology().active().epochReady(2).coordinate, 2, TimeUnit.MINUTES);
+            }
+
+            // or the replicas can forget the second write before it is checked
+            for (Node node : cluster)
+                node.durability().shards().stop();
+
             Node node4 = cluster.get(4);
-            TxnId txnId2 = node4.nextTxnIdWithDefaultFlags(keys, Write, Key);
+            TxnId txnId2 = node4.nextTxnIdWithDefaultFlags(2, cluster.get(5).uniqueNow(), keys, Write, Key, TxnId.Cardinality.Any);
             Txn txn2 = writeTxn(keys);
             getUninterruptibly(node4.coordinate(txnId2, txn2));
 
-            // new nodes should have the previous epoch's operation as a dependency
-            cluster.nodes(4, 5).forEach(node -> {
-                try
-                {
-                    getUninterruptibly(node.commandStores().forEach("Test", txnId2, keys.toParticipants(), 2, 2, safeStore -> {
-                        StoreParticipants participants = StoreParticipants.update(safeStore, keys.toParticipants(), txnId2.epoch(), txnId2, txnId2.epoch());
-                        Command command = safeStore.get(txnId2, participants).current();
-                        Assertions.assertTrue(command.partialDeps().contains(txnId1));
-                    }));
-                }
-                catch (ExecutionException e)
-                {
-                    throw new AssertionError(e.getCause());
-                }
-            });
+            for (Node node : cluster.nodes(4, 5))
+            {
+                spinUntilSuccess(() -> getUninterruptibly(node.commandStores().forEach("Test", txnId2, keys.toParticipants(), 2, 2, safeStore -> {
+                    SafeCommand safeCommand = safeStore.ifInitialised(txnId2);
+                    Assertions.assertNotNull(safeCommand);
+                    Command command = safeCommand.current();
+                    Assertions.assertTrue(command.saveStatus().hasBeen(Status.Stable), () -> command.saveStatus().toString());
+                    PartialDeps deps = command.partialDeps();
+                    Assertions.assertNotNull(deps);
+                    Assertions.assertTrue(deps.contains(txnId1) || deps.txnIds().stream().anyMatch(witnesses::contains), deps::toString);
+                })));
+            }
         }
     }
 

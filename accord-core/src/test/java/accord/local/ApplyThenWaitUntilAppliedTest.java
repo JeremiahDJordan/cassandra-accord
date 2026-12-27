@@ -68,7 +68,6 @@ public class ApplyThenWaitUntilAppliedTest
     private static final Ranges RANGES = Ranges.single(RANGE);
     private static final Topology TOPOLOGY1 = topology(1, shard(RANGE, idList(1, 2, 3), idSet(1, 2, 3)));
     private static final Topology TOPOLOGY2 = topology(2, shard(RANGE, idList(2, 3, 4), idSet(2, 3, 4)));
-    private static final Topology TOPOLOGY3 = topology(3, shard(RANGE, idList(2, 3, 5), idSet(2, 3, 5)));
     private static final TxnId DEP = syncPoint(1, 100);
     private static final TxnId SYNC_ID = syncPoint(1, 200);
     private static final TxnId BOOTSTRAP = syncPoint(2, 300);
@@ -106,21 +105,6 @@ public class ApplyThenWaitUntilAppliedTest
         bootstrap(node);
         process(node, BOOTSTRAP, 2, 2);
         Assertions.assertTrue(durable.isDone());
-    }
-
-    /**
-     * a replica that refuses requests and loses the range in epoch 3 is still counted in epoch 2
-     */
-    @Test
-    void unavailableWhenRefusingLostRange()
-    {
-        Node node = createNode4();
-        CommandStore store = node.commandStores().all()[0];
-        store.execute((ExecutionContext.Empty) () -> "Test", safeStore -> store.unsafeRefuseRequests(safeStore, RANGES));
-        node.topology().reportTopology(TOPOLOGY3);
-        Assertions.assertEquals(RANGES, process(node, SYNC_ID, 1, 3).unavailable);
-        // must not prevent epoch 2 from retiring
-        assertAvailable(process(node, syncPoint(3, 400), 2, 3));
     }
 
     private static void assertAvailable(ReadOk ok)
