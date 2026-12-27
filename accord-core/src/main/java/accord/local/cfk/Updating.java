@@ -789,7 +789,7 @@ class Updating
                 {
                     for (int i = pos; i <= maxAppliedWriteByExecuteAt; ++i)
                     {
-                        if (committedByExecuteAt[pos].witnesses(newInfo))
+                        if (committedByExecuteAt[i].witnesses(newInfo))
                             reportLinearizabilityViolation(cfk.key, newInfo.plainTxnId(), newInfo.plainExecuteAt(), committedByExecuteAt[i].plainTxnId(), committedByExecuteAt[i].plainExecuteAt());
                     }
                 }
