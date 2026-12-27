@@ -163,7 +163,7 @@ class Bootstrap
                 TxnId bound = e.getKey();
                 Ranges slice = ranges.slice(e.getValue(), Minimal);
                 if (!slice.isEmpty())
-                    results.add(commandStore.markSafeToRead(bound, TxnId.max(bound, safeToReadAt), slice));
+                    results.add(commandStore.markSafeToRead(bound, Timestamp.mergeMax(bound, safeToReadAt), slice));
             }
             return results.isEmpty() ? AsyncResults.success(null) : AsyncResults.reduce(results, Reduce.toNull());
         }
