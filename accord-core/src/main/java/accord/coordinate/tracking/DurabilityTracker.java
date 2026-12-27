@@ -23,6 +23,7 @@ import accord.local.durability.DurabilityLevel;
 import accord.local.durability.DurabilityService.SyncLocal;
 import accord.local.durability.DurabilityService.SyncReadable;
 import accord.local.durability.DurabilityService.SyncRemote;
+import accord.primitives.Ranges;
 import accord.topology.Shard;
 import accord.topology.Topologies;
 import accord.utils.Invariants;
@@ -65,6 +66,8 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
         protected int minorityQuorumSuccesses;
         protected int waitingOnSuccess;
         protected int waitingOn;
+        // eligible replicas that have applied, but are still bootstrapping a range they have gained
+        protected int bootstrapping;
 
         public DurabilityShardTracker(SortedArrayList<Node.Id> staleOrRemoved, Shard shard)
         {
@@ -109,6 +112,13 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
             return onResponse(false);
         }
 
+        public ShardOutcome<? super DurabilityTracker> onUnavailable(Node.Id from, Ranges unavailableAndOwnedBefore)
+        {
+            if (!ineligibleSet.contains(from.id) && !unavailableAndOwnedBefore.intersects(shard.range))
+                ++bootstrapping;
+            return onResponse(false);
+        }
+
         private ShardOutcome<? super DurabilityTracker> onResponse(boolean newQuorum)
         {
             if (--waitingOn > 0)
@@ -128,7 +138,16 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
 
         public boolean hasMinorityQuorumSuccess()
         {
-            return minorityQuorumSuccesses >= Math.min(shard.minorityQuorumSize(), eligible());
+            return minorityQuorumSuccesses >= Math.min(shard.minorityQuorumSize(), eligible()) || hasSucceededWithoutBootstrapping();
+        }
+
+        /**
+         * Replicas that are still bootstrapping a range they have gained can be waiting for this themselves. They have applied the
+         * sync point before they answer that they are unavailable, so it is enough if all others have succeeded.
+         */
+        private boolean hasSucceededWithoutBootstrapping()
+        {
+            return waitingOnSuccess <= bootstrapping && waitingOnSuccess < eligible();
         }
 
         private int eligible()
@@ -187,6 +206,14 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
     public RequestStatus recordFailure(Node.Id node)
     {
         return recordResponse(this, node, DurabilityShardTracker::onFailure, node);
+    }
+
+    /**
+     * @param unavailableAndOwnedBefore the ranges the node couldn't answer for although it hasn't only just gained them
+     */
+    public RequestStatus recordUnavailable(Node.Id node, Ranges unavailableAndOwnedBefore)
+    {
+        return recordResponse(this, node, (shard, ranges) -> shard.onUnavailable(node, ranges), unavailableAndOwnedBefore);
     }
 
     public boolean hasFailed()

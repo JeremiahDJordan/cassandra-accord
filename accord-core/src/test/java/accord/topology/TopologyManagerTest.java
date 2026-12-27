@@ -144,6 +144,27 @@ public class TopologyManagerTest
         Assertions.assertTrue(tm.unsafeGetActiveEpoch(2).isQuorumReady());
     }
 
+    @Test
+    void ownedBeforeGainingRange()
+    {
+        Range range = range(0, 100);
+        Ranges ranges = Ranges.of(range);
+        TopologyManager tm = createTopologyManager();
+        tm.reportTopology(topology(1, shard(range, idList(1, 2, 3))));
+        tm.reportTopology(topology(2, shard(range, idList(1, 3, 4))));
+        tm.reportTopology(topology(3, shard(range, idList(1, 4, 5))));
+
+        Assertions.assertEquals(ranges, tm.active().ownedBefore(id(1), ranges));
+        Assertions.assertEquals(Ranges.EMPTY, tm.active().ownedBefore(id(4), ranges));
+        Assertions.assertEquals(Ranges.EMPTY, tm.active().ownedBefore(id(5), ranges));
+
+        // 4 must have bootstrapped the lower half
+        Ranges low = Ranges.of(range(0, 50));
+        tm.onEpochRetired(low, 1);
+        Assertions.assertEquals(low, tm.active().ownedBefore(id(4), ranges));
+        Assertions.assertEquals(Ranges.EMPTY, tm.active().ownedBefore(id(5), ranges));
+    }
+
     /**
      * A topology that fills a gap must be activated even if it is reported after another thread in updateActive()
      * has observed the gap, but before that thread has relinquished ownership of the update.

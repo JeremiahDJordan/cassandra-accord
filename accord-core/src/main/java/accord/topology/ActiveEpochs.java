@@ -49,6 +49,7 @@ import accord.utils.Invariants;
 
 import static accord.api.ProtocolModifiers.QuorumEpochIntersections.Include.Owned;
 import static accord.api.ProtocolModifiers.QuorumEpochIntersections.Include.Unsynced;
+import static accord.primitives.Routables.Slice.Minimal;
 
 public final class ActiveEpochs implements Iterable<ActiveEpoch>
 {
@@ -256,6 +257,23 @@ public final class ActiveEpochs implements Iterable<ActiveEpoch>
     Ranges retired(Ranges ranges, long epoch)
     {
         return closedOrRetired(ranges, epoch, ActiveEpoch::recordRetired);
+    }
+
+    /**
+     * Those {@code ranges} that {@code id} already owned in the earliest epoch that isn't retired for them. It may still be
+     * bootstrapping the others, as an epoch isn't retired before all replicas of the next one have bootstrapped.
+     */
+    public Ranges ownedBefore(Node.Id id, Ranges ranges)
+    {
+        Ranges owned = Ranges.EMPTY;
+        for (int i = epochs.length - 1; i >= 0 && !ranges.isEmpty(); --i)
+        {
+            ActiveEpoch epoch = epochs[i];
+            Ranges earliest = ranges.slice(epoch.all().ranges(), Minimal).without(epoch.retired());
+            owned = owned.with(earliest.slice(epoch.all().rangesForNode(id), Minimal));
+            ranges = ranges.without(earliest);
+        }
+        return owned;
     }
 
     public ActiveEpoch get(long epoch) throws TopologyException

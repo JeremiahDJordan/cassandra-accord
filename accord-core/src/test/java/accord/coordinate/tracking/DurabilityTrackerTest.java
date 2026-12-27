@@ -21,8 +21,12 @@ package accord.coordinate.tracking;
 import java.util.Arrays;
 import java.util.stream.IntStream;
 
+import accord.local.durability.DurabilityLevel;
+import accord.local.durability.DurabilityService.SyncRemote;
 import accord.primitives.Range;
+import accord.primitives.Ranges;
 import accord.topology.Topology;
+import accord.utils.SortedArrays.SortedArrayList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -138,11 +142,92 @@ public class DurabilityTrackerTest
         Assertions.assertEquals(quorum, responses.hasQuorumSuccess());
     }
 
+    @Test
+    void replicasThatHaveGainedTheRangeAreNotNeeded()
+    {
+        DurabilityTracker tracker = hardRemoved(3, 0);
+        tracker.recordUnavailable(id(2), Ranges.EMPTY);
+        tracker.recordUnavailable(id(3), Ranges.EMPTY);
+        Assertions.assertEquals(SyncRemote.NoRemote, remote(tracker));
+        tracker.recordSuccess(id(1));
+        Assertions.assertEquals(SyncRemote.MinorityQuorumAndWaitedForAll, remote(tracker));
+        // but they are for a quorum
+        Assertions.assertFalse(tracker.hasQuorumSuccess());
+    }
+
+    @Test
+    void allOtherReplicasAreNeeded()
+    {
+        DurabilityTracker tracker = hardRemoved(5, 0);
+        for (int i = 3; i <= 5; i++)
+            tracker.recordUnavailable(id(i), Ranges.EMPTY);
+        tracker.recordSuccess(id(1));
+        Assertions.assertEquals(SyncRemote.NoRemote, remote(tracker));
+        tracker.recordSuccess(id(2));
+        Assertions.assertEquals(SyncRemote.MinorityQuorumAndWaitedForAll, remote(tracker));
+    }
+
+    @Test
+    void replicasThatOwnedTheRangeOrDoNotAnswerStillCount()
+    {
+        DurabilityTracker lostLog = hardRemoved(3, 0);
+        lostLog.recordSuccess(id(1));
+        lostLog.recordUnavailable(id(2), Ranges.of(range));
+        lostLog.recordUnavailable(id(3), Ranges.of(range));
+        Assertions.assertEquals(SyncRemote.NoRemote, remote(lostLog));
+
+        DurabilityTracker down = hardRemoved(3, 0);
+        down.recordSuccess(id(1));
+        down.recordFailure(id(2));
+        down.recordFailure(id(3));
+        Assertions.assertEquals(SyncRemote.NoRemote, remote(down));
+    }
+
+    @Test
+    void someReplicaHasToSucceed()
+    {
+        DurabilityTracker tracker = hardRemoved(3, 0);
+        for (int i = 1; i <= 3; i++)
+            tracker.recordUnavailable(id(i), Ranges.EMPTY);
+        Assertions.assertEquals(SyncRemote.NoRemote, remote(tracker));
+    }
+
+    @Test
+    void staleReplicaDoesNotStandInForAnother()
+    {
+        // 2 is stale, 3 to 5 have gained the range
+        Topology topology = new Topology(1, Topology.NO_IDS, Topology.NO_IDS, idList(2), shard(range, idList(1, 2, 3, 4, 5)));
+        DurabilityTracker tracker = new DurabilityTracker(topologies(topology));
+        for (int i = 3; i <= 5; i++)
+            tracker.recordUnavailable(id(i), Ranges.EMPTY);
+        tracker.recordSuccess(id(2));
+        tracker.recordFailure(id(1));
+        Assertions.assertEquals(SyncRemote.NoRemote, remote(tracker));
+    }
+
+    @Test
+    void replicaOutsideElectorateFinishesFirst()
+    {
+        // 2 to 4 have gained the range
+        DurabilityTracker tracker = new DurabilityTracker(topologies(topology(1, shard(range, idList(1, 2, 3, 4), idSet(1, 2, 3)))));
+        tracker.recordSuccess(id(4));
+        tracker.recordUnavailable(id(2), Ranges.EMPTY);
+        tracker.recordUnavailable(id(3), Ranges.EMPTY);
+        Assertions.assertEquals(SyncRemote.NoRemote, remote(tracker));
+        tracker.recordSuccess(id(1));
+        Assertions.assertEquals(SyncRemote.MinorityQuorumAndWaitedForAll, remote(tracker));
+    }
+
     // the nodes with the lowest ids are removed
     private static DurabilityTracker hardRemoved(int rf, int removed)
     {
         int[] ids = IntStream.rangeClosed(1, rf).toArray();
         Topology topology = topology(1, shard(range, idList(ids), idSet(ids)));
         return new DurabilityTracker(topologies(topology.withHardRemoved(idList(Arrays.copyOf(ids, removed)))));
+    }
+
+    private static SyncRemote remote(DurabilityTracker tracker)
+    {
+        return tracker.results(id(1), true, false, SortedArrayList.ofSorted(id(1))).foldl((DurabilityLevel level, SyncRemote ignore) -> level.remote, null);
     }
 }
