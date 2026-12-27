@@ -28,6 +28,7 @@ import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import accord.api.Agent;
 import accord.api.Data;
 import accord.api.Result;
 import accord.api.Result.PersistableResult;
@@ -1356,8 +1357,13 @@ public class Commands
             }
             else
             {
-                safeStore.commandStore().execute(this, this, safeStore.agent());
+                execute(safeStore);
             }
+        }
+
+        void execute(SafeCommandStore safeStore)
+        {
+            safeStore.commandStore().execute(this, this, safeStore.agent());
         }
 
         @Override
@@ -1383,7 +1389,7 @@ public class Commands
             SafeCommand depSafe = null;
             if (loadDepId != null)
             {
-                depSafe = safeStore.ifInitialised(loadDepId);
+                depSafe = safeStore.ifInitialisedNoLogFault(loadDepId);
                 if (depSafe == null) // TODO (required): slice to waiting.participants().waitsOn? can simplify method
                     depSafe = initialiseOrRemoveDependency(safeStore, waitingSafe, loadDepId, partialDeps.participants(loadDepId));
             }
@@ -1427,7 +1433,7 @@ public class Commands
                     if (depSafe == null)
                     {
                         loadDepId = directlyBlockedOn;
-                        safeStore.commandStore().execute(this, this, safeStore.agent());
+                        execute(safeStore);
                         return true;
                     }
                 }
@@ -1535,9 +1541,9 @@ public class Commands
 
             if (status.any(LOCALLY_APPLIED))
             {
-                // we've been applied or invalidated
+                // we've been applied or invalidated, though we may have lost the record of this if we have bootstrapped since
                 SaveStatus saveStatus = saveStatusGetter.apply(ifNotRedundant);
-                Invariants.require(saveStatus.hasBeen(Applied) || !saveStatus.hasBeen(PreCommitted));
+                Invariants.require(saveStatus.hasBeen(Applied) || !saveStatus.hasBeen(PreCommitted) || status.any(UNREADY));
                 removeRedundantDependencies(safeStore, waitingSafe, depId);
                 return null;
             }
@@ -1591,12 +1597,14 @@ public class Commands
     {
         static class CountingConsumer
         {
-            final Consumer<SafeCommandStore> onDone;
+            final Consumer<Throwable> onFail;
+            Consumer<SafeCommandStore> onDone;
             int count;
 
-            CountingConsumer(Consumer<SafeCommandStore> onDone)
+            CountingConsumer(Consumer<SafeCommandStore> onDone, Consumer<Throwable> onFail)
             {
                 this.onDone = onDone;
+                this.onFail = onFail;
             }
 
             void increment()
@@ -1606,8 +1614,24 @@ public class Commands
 
             void decrement(SafeCommandStore safeStore)
             {
-                if (--count == -1 && onDone != null)
-                    onDone.accept(safeStore);
+                if (--count == -1)
+                    done(safeStore);
+            }
+
+            // on failure we don't wait for any others that are still running
+            void done(SafeCommandStore safeStore)
+            {
+                Consumer<SafeCommandStore> onDone = this.onDone;
+                this.onDone = null;
+                if (onDone == null)
+                    return;
+
+                try { onDone.accept(safeStore); }
+                catch (Throwable t)
+                {
+                    onFail.accept(t);
+                    throw t;
+                }
             }
         }
 
@@ -1615,9 +1639,9 @@ public class Commands
         final boolean transitivelyNotifyListeners;
         final boolean transitivelyNotifyWaitingOn;
 
-        NotifyWaitingOnPlus(SafeCommand root, Consumer<SafeCommandStore> onDone, boolean transitivelyNotifyListeners, boolean transitivelyNotifyWaitingOn)
+        NotifyWaitingOnPlus(SafeCommand root, Consumer<SafeCommandStore> onDone, Consumer<Throwable> onFail, boolean transitivelyNotifyListeners, boolean transitivelyNotifyWaitingOn)
         {
-            this(root, new CountingConsumer(onDone), transitivelyNotifyListeners, transitivelyNotifyWaitingOn);
+            this(root, new CountingConsumer(onDone, onFail), transitivelyNotifyListeners, transitivelyNotifyWaitingOn);
         }
 
         NotifyWaitingOnPlus(SafeCommand root, CountingConsumer onDone, boolean transitivelyNotifyListeners, boolean transitivelyNotifyWaitingOn)
@@ -1626,6 +1650,26 @@ public class Commands
             this.onDone = onDone;
             this.transitivelyNotifyListeners = transitivelyNotifyListeners;
             this.transitivelyNotifyWaitingOn = transitivelyNotifyWaitingOn;
+        }
+
+        @Override
+        void execute(SafeCommandStore safeStore)
+        {
+            CommandStore commandStore = safeStore.commandStore();
+            Agent agent = safeStore.agent();
+            commandStore.execute(this, this, (success, fail) -> {
+                if (fail == null)
+                    return;
+
+                try { agent.accept(null, fail); }
+                finally
+                {
+                    commandStore.execute((ExecutionContext.Empty) () -> "Failed " + reason(), onDone::done, (success0, fail0) -> {
+                        if (fail0 != null)
+                            onDone.onFail.accept(fail0);
+                    });
+                }
+            });
         }
 
         @Override
@@ -1664,12 +1708,21 @@ public class Commands
 
         public static MaybeExecuteAdapter adapter(Consumer<SafeCommandStore> onDone, boolean transitivelyNotifyListeners, boolean transitivelyNotifyWaitingOn)
         {
+            return adapter(onDone, ignore -> {}, transitivelyNotifyListeners, transitivelyNotifyWaitingOn);
+        }
+
+        /**
+         * @param onDone also called if a step fails, which is reported to the agent
+         * @param onFail called if onDone can't be called any more
+         */
+        public static MaybeExecuteAdapter adapter(Consumer<SafeCommandStore> onDone, Consumer<Throwable> onFail, boolean transitivelyNotifyListeners, boolean transitivelyNotifyWaitingOn)
+        {
             return new Commands.MaybeExecuteAdapter()
             {
                 @Override
                 public void notifyWaiting(SafeCommandStore safeStore, SafeCommand waiting)
                 {
-                    new NotifyWaitingOnPlus(waiting, onDone, transitivelyNotifyListeners, transitivelyNotifyWaitingOn).start(safeStore);
+                    new NotifyWaitingOnPlus(waiting, onDone, onFail, transitivelyNotifyListeners, transitivelyNotifyWaitingOn).start(safeStore);
                 }
 
                 @Override
