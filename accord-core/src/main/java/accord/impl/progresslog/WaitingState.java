@@ -776,6 +776,8 @@ abstract class WaitingState extends HomeState
 
                     // we don't think we have anything to wait for, but we have encountered some notReady responses; queue up a retry
                     state.setAwaitDone(roundSize);
+                    probe(txnId, "NOTREADY " + kind + " querying " + querying + " status " + command.saveStatus() + " blockedUntil " + state.blockedUntil() + (notReady.isEmpty() ? " all ready" : ready.isEmpty() ? " none ready" : " some ready")
+                                 + (awaitRoute.equals(slicedRoute) ? "" : " awaitHomeOnly") + " homeSatisfies " + state.homeSatisfies() + " found " + foundAtLeast);
                     state.incrementWaitingRunCounter();
                     state.set(safeStore, owner, querying, Queued);
                 }
@@ -939,8 +941,19 @@ abstract class WaitingState extends HomeState
     }
 
     // TODO (expected): use back-off counter here
+    public static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger> PROBE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final org.slf4j.Logger probeLogger = org.slf4j.LoggerFactory.getLogger(WaitingState.class);
+
+    private static void probe(TxnId txnId, String reason)
+    {
+        int count = PROBE.computeIfAbsent(reason, k -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+        if (count <= 3)
+            probeLogger.info("RETRYPROBE {} {}", txnId, reason);
+    }
+
     private void retry(SafeCommandStore safeStore, SafeCommand safeCommand, DefaultProgressLog owner, BlockedUntil querying, @Nullable Tracing tracing)
     {
+        probe(txnId, "RETRY querying " + querying + " status " + safeCommand.current().saveStatus() + " everyone " + contactEveryone());
         incrementWaitingRunCounter();
         if (!contactEveryone())
         {
