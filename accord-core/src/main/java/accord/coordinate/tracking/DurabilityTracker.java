@@ -62,6 +62,7 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
         protected final IntHashSet ineligibleSet;
         protected int waitingOnSuccess;
         protected int waitingOn;
+        protected int unavailable;
 
         public DurabilityShardTracker(SortedArrayList<Node.Id> staleOrRemoved, Shard shard)
         {
@@ -101,6 +102,13 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
             return onResponse(false);
         }
 
+        public ShardOutcome<? super DurabilityTracker> onUnavailable(Node.Id from)
+        {
+            if (!ineligibleSet.contains(from.id))
+                ++unavailable;
+            return onResponse(false);
+        }
+
         private ShardOutcome<? super DurabilityTracker> onResponse(boolean newQuorum)
         {
             if (--waitingOn > 0)
@@ -121,7 +129,7 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
 
         public boolean hasMinorityQuorumSuccess()
         {
-            return including.size() >= Math.min(shard.minorityQuorumSize(), eligible());
+            return including.size() >= Math.max(1, Math.min(shard.minorityQuorumSize(), eligible() - unavailable));
         }
 
         private int eligible()
@@ -180,6 +188,11 @@ public class DurabilityTracker extends SimpleTracker<DurabilityTracker.Durabilit
     public RequestStatus recordFailure(Node.Id node)
     {
         return recordResponse(this, node, DurabilityShardTracker::onFailure, node);
+    }
+
+    public RequestStatus recordUnavailable(Node.Id node)
+    {
+        return recordResponse(this, node, DurabilityShardTracker::onUnavailable, node);
     }
 
     public boolean hasFailed()
