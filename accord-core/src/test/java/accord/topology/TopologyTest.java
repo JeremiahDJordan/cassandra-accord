@@ -38,7 +38,6 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.TreeSet;
 import java.util.function.Consumer;
 
 import static accord.topology.TopologyUtils.routingKey;
@@ -140,6 +139,12 @@ public class TopologyTest
                 .isHostsEqualTo(shard.nodes)
                 .isRangesEqualTo(shard.range);
 
+                for (Node.Id node : shard.nodes)
+                {
+                    assertThat(subset.forNode(node)).isRangesEqualTo(topology.rangesForNode(node));
+                    assertThat(trimmed.forNode(node)).isRangesEqualTo(shard.range)
+                                                    .isRangesEqualTo(trimmed.rangesForNode(node));
+                }
                 checkTopology(subset, rs);
                 {
                     List<Shard> forEachShard = new ArrayList<>(1);
@@ -170,14 +175,6 @@ public class TopologyTest
                     foldl.accept(unseekables);
                     visitNodeForKeysOnceOrMore.accept(unseekables);
                 }
-
-                for (Node.Id node : new TreeSet<>(subset.nodes()))
-                {
-                    assertThat(subset.forNode(node))
-                    .isEqualTo(trimmed.forNode(node))
-                    .isRangesEqualTo(subset.rangesForNode(node))
-                    .isRangesEqualTo(trimmed.rangesForNode(node));
-                }
             }
         });
     }
@@ -186,8 +183,11 @@ public class TopologyTest
     {
         for (Node.Id node : topology.nodes())
         {
-            Topology subset = topology.forNode(node);
-            assertThat(subset).isRangesEqualTo(topology.rangesForNode(node));
+            // Node lookups cover the global topology, but folds visit only the selected shards.
+            Topology forNode = topology.forNode(node);
+            assertThat(forNode).isEqualTo(topology.global().forNode(node))
+                               .isRangesEqualTo(topology.rangesForNode(node));
+            Topology subset = forNode.selectIfExists(topology.ranges());
 
             assertThat(topology.mapReduceOn(node, 0, (p1, p2, p3, idx) -> System.identityHashCode(topology.get(idx)), 0, 0, 0, Integer::sum, 0))
                     .isEqualTo(subset.shards().stream().mapToInt(System::identityHashCode).sum())

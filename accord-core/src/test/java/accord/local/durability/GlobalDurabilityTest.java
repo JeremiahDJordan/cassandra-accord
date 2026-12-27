@@ -19,49 +19,52 @@
 
 package accord.local.durability;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
-import java.util.concurrent.atomic.AtomicInteger;
-
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
+import accord.api.Scheduler;
 import accord.local.Node;
+import accord.messages.GetDurableBefore;
+import accord.messages.SetGloballyDurable;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static accord.Utils.id;
+import static accord.Utils.idList;
+import static accord.Utils.shard;
+import static accord.Utils.topology;
+import static accord.impl.IntKey.range;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
-// this file was authored by LLM
 class GlobalDurabilityTest
 {
-    private static void startGlobalSync(GlobalDurability durability) throws Exception
-    {
-        Method method = GlobalDurability.class.getDeclaredMethod("startGlobalSync");
-        method.setAccessible(true);
-        method.invoke(durability);
-    }
-
-    private static int inflight(GlobalDurability durability) throws Exception
-    {
-        Field field = GlobalDurability.class.getDeclaredField("inflight");
-        field.setAccessible(true);
-        return field.getInt(durability);
-    }
-
     @Test
-    void failedLaunchRefundsReservedPermits() throws Exception
+    void failedLaunchRefundsReservedPermits()
     {
-        GlobalDurability durability = new GlobalDurability(mock(Node.class));
-        AtomicInteger attempts = new AtomicInteger();
-        durability.setMaxConcurrency(2);
-        durability.setSelectSendTo(topology -> {
-            attempts.incrementAndGet();
-            throw new IllegalStateException("injected launch failure");
-        });
+        Node node = mock(Node.class);
+        Scheduler scheduler = mock(Scheduler.class);
+        when(node.id()).thenReturn(id(1));
+        when(node.scheduler()).thenReturn(scheduler);
+        ArgumentCaptor<Runnable> sync = ArgumentCaptor.forClass(Runnable.class);
+        when(scheduler.selfRecurring(sync.capture(), anyLong(), any())).thenReturn(Scheduler.CANCELLED);
 
-        startGlobalSync(durability);
-        assertEquals(0, inflight(durability));
-        startGlobalSync(durability);
-        assertEquals(2, attempts.get(), "second cycle must not be suppressed");
-        assertEquals(0, inflight(durability));
+        GlobalDurability durability = new GlobalDurability(node);
+        durability.setMaxConcurrency(2);
+        durability.updateTopology(topology(shard(range(0, 100), idList(1, 2))));
+        durability.setSelectSendTo(t -> id(2));
+        durability.setSelectReadFrom(t -> id(2));
+        when(node.send(eq(id(2)), any(SetGloballyDurable.class), any(), any(), any()))
+        .thenThrow(new IllegalStateException("injected launch failure"))
+        .thenReturn(null);
+
+        durability.start();
+        sync.getValue().run();
+        sync.getValue().run();
+        verify(node, times(2)).send(eq(id(2)), any(SetGloballyDurable.class), any(), any(), any());
+        verify(node).send(eq(id(2)), any(GetDurableBefore.class), any(), any(), any());
     }
 }
