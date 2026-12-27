@@ -723,7 +723,14 @@ abstract class WaitingState extends HomeState
                     {
                         Invariants.expect(awaitRoute.isHomeKeyOnlyRoute());
                         Invariants.expect(state.homeSatisfies().compareTo(querying) >= 0 || state.homePhase() == HomePhase.Done);
-                        // nothing to do, fall through and retry
+                        if (BlockedUntil.forSaveStatus(command.saveStatus()).compareTo(querying) >= 0)
+                        {
+                            // we have what we asked the home shard for, so continue with the next state
+                            state.setAwaitDone(roundSize);
+                            state.runInternal(safeStore, safeCommand, owner, tracing, Run.Advanced);
+                            return;
+                        }
+                        // otherwise fall through and retry
                     }
                     else if (notReady.isEmpty())
                     {
