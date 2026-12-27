@@ -496,6 +496,23 @@ public class TopologyRandomizer
         if (newShards == oldShards)
             return null;
 
+        return announce(current, newShards);
+    }
+
+    /**
+     * Start a new epoch without changing any shard
+     */
+    public synchronized void maybeRepeatTopology()
+    {
+        if (topologyUpdates.pendingTopologies() > 5)
+            return;
+
+        Topology current = epochs.get(epochs.size() - 1);
+        announce(current, current.unsafeGetShards().clone());
+    }
+
+    private Topology announce(Topology current, Shard[] newShards)
+    {
         Topology nextTopology = new Topology(current.epoch + 1, newShards);
 
         Map<Id, Ranges> nextAdditions = Topology.computeNodeAdditions(current, nextTopology);
