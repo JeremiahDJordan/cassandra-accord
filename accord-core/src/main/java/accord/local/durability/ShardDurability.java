@@ -117,6 +117,10 @@ public class ShardDurability
          */
         int activeIndex, nextIndex, nextToIndex, cycleLength;
         int currentSplits, maxSplits;
+        /**
+         * a user request tries the whole shard at once, unless that has failed recently
+         */
+        boolean divideRequests;
 
         long lastStartedAtMicros;
         long cycleStartedAtMicros;
@@ -330,11 +334,14 @@ public class ShardDurability
                 --retries;
 
             // try larger ranges only once a whole shard's worth has succeeded, as each attempt that is too large has to time out
-            if (++successesSinceTimeout >= currentSplits && currentSplits > cycleLength)
-            {
+            if (++successesSinceTimeout < currentSplits)
+                return;
+
+            successesSinceTimeout = 0;
+            if (currentSplits > cycleLength)
                 currentSplits = Math.max(cycleLength, (currentSplits + 1) / 2);
-                successesSinceTimeout = 0;
-            }
+            else
+                divideRequests = false;
         }
 
         synchronized void retry(Ranges ranges, Throwable failure)
@@ -347,7 +354,12 @@ public class ShardDurability
             boolean collision = failure instanceof Preempted || failure instanceof Invalidated;
             if (!collision)
                 successesSinceTimeout = 0;
-            if (!collision && currentSplits < maxSplits)
+            if (!collision && activeRequest != null && !divideRequests)
+            {
+                divideRequests = true;
+                logger.info("Dividing requests for shard {} into {} splits", shard.range, currentSplits);
+            }
+            else if (!collision && currentSplits < maxSplits)
             {
                 currentSplits = Math.min(currentSplits * 2, maxSplits);
                 logger.info("Increased numberOfSplits to {} for shard {}", currentSplits, shard.range);
@@ -373,8 +385,21 @@ public class ShardDurability
 
             Invariants.require(scheduled == null);
             Invariants.require(active != null);
+            // nobody waits any more for what was achieved in another way
+            if (activeRequest != null)
+            {
+                active = active.without(activeRequest.achieved());
+                if (active.isEmpty())
+                {
+                    active = null;
+                    activeRequest = null;
+                    updateActive();
+                    return;
+                }
+            }
+
             ShardDistributor distributor = node.commandStores().shardDistributor();
-            Ranges ranges = distributor.selectFirstSubRanges(shard.range, active, currentSplits);
+            Ranges ranges = distributor.selectFirstSubRanges(shard.range, active, activeRequest != null && !divideRequests ? 1 : currentSplits);
 
             lastStartedAtMicros = node.elapsed(MICROSECONDS);
             long minEpoch = 0;
