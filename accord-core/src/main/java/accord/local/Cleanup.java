@@ -283,7 +283,11 @@ public enum Cleanup
         // TODO (expected): should check touches only for requests that assemble dependency responses
         RedundantStatus touchesStatus = redundantBefore.status(txnId, null, participants.touches());
         if (hasLogFault(touchesStatus, saveStatus))
-            throw logFault(txnId, participants, touchesStatus);
+        {
+            if (input.throwIfLogFault())
+                throw logFault(txnId, participants, touchesStatus);
+            return NO;
+        }
 
         if (saveStatus.hasBeen(Truncated) || saveStatus == Uninitialised)
             return NO;
@@ -299,15 +303,18 @@ public enum Cleanup
 
         RedundantStatus ownStatus = redundantBefore.status(txnId, null, participants.owns());
         if (hasLogFault(ownStatus, saveStatus))
-            throw logFault(txnId, participants, ownStatus);
+        {
+            if (input.throwIfLogFault())
+                throw logFault(txnId, participants, ownStatus);
+            return NO;
+        }
         return cleanupUndecided(txnId, ownStatus, isCovering);
     }
 
     /**
      * We have nothing left to answer for and may not trust what we hold, so a FULL read refuses.  Note that
      * this is only reachable for FULL: {@code cleanupWithoutFullRoute} returns NO for PARTIAL before either
-     * of its call sites, and {@code cleanupWithFullRoute} tests {@code input == FULL} explicitly - a log
-     * fault never rewrites the log.
+     * of its call sites, and both test {@code input.throwIfLogFault()} explicitly - a log fault never rewrites the log.
      */
     private static LogFaultException logFault(TxnId txnId, StoreParticipants participants, RedundantStatus redundant)
     {
@@ -318,6 +325,10 @@ public enum Cleanup
     {
         if (input.isPartial() || saveStatus.hasBeen(PreCommitted))
             return NO;
+
+        // the transaction may have been decided, and the decision lost with the log
+        if (hasLogFault(redundant, saveStatus))
+            return redundant.all(SHARD_APPLIED, LOCALLY_REDUNDANT) ? vestigial(txnId) : NO;
 
         return cleanupUndecided(txnId, redundant, true);
     }
