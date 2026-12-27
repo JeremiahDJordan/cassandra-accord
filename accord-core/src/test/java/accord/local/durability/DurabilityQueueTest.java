@@ -66,9 +66,9 @@ import accord.utils.async.AsyncResults;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 
+import static accord.Utils.ids;
 import static accord.burn.BurnTestBase.HASH_RANGE_END;
 import static accord.burn.BurnTestBase.HASH_RANGE_START;
-import static accord.burn.BurnTestBase.generateIds;
 import static accord.impl.PrefixedIntHashKey.ranges;
 import static accord.local.durability.DurabilityService.SyncLocal.NoLocal;
 import static accord.local.durability.DurabilityService.SyncLocal.Self;
@@ -461,7 +461,7 @@ public class DurabilityQueueTest
     private static void test(RandomSource rnd)
     {
         int rf = rnd.nextInt(3, 9);
-        List<Node.Id> nodes = generateIds(false, rnd.nextInt(rf, rf * 3));
+        List<Node.Id> nodes = ids(rnd.nextInt(rf, rf * 3));
 
         TopologyFactory factory = new TopologyFactory(rf, ranges(0, HASH_RANGE_START, HASH_RANGE_END, rnd.nextInt(Math.max(nodes.size() + 1, rf), nodes.size() * 3)));
         Topology topology = factory.toTopology(nodes);

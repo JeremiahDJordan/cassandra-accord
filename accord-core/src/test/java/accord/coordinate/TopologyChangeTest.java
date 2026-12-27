@@ -135,13 +135,13 @@ public class TopologyChangeTest
         }
     }
 
-    private static boolean isExclSyncPoint(Message message)
+    private static boolean isForExclSyncPoint(Message message)
     {
-        if (!(message instanceof PreAccept))
+        if (!(message instanceof Request))
             return false;
 
-        PreAccept preAccept = (PreAccept) message;
-        return preAccept.txnId.is(ExclusiveSyncPoint);
+        TxnId txnId = ((Request) message).primaryTxnId();
+        return txnId != null && txnId.is(ExclusiveSyncPoint);
     }
 
     private static void assertEpochRejection(Node node, Keys keys, long epoch, boolean rejectionExpected)
@@ -152,7 +152,7 @@ public class TopologyChangeTest
             if (node.epoch() < epoch)
                 throw new AssertionError(String.format("node[%s] epoch %s is less than check epoch %s", node.id(), node.epoch(), epoch));
 
-            node.commandStores().forEach("Test", participants, 1, node.epoch(), safeStore -> {
+            getUninterruptibly(node.commandStores().forEach("Test", participants, 1, node.epoch(), safeStore -> {
                 boolean rejected = safeStore.commandStore().isRejectedIfNotPreAccepted(TxnId.minForEpoch(epoch), participants);
                 if (rejected != rejectionExpected)
                 {
@@ -163,7 +163,7 @@ public class TopologyChangeTest
                                                rejectionExpected? "was" : "was not");
                     throw new AssertionError(msg);
                 }
-            });
+            }));
         }
         catch (Throwable e)
         {
@@ -204,15 +204,17 @@ public class TopologyChangeTest
                 .topology(topology1)
                 .build())
         {
+            for (Node node : cluster)
+                ((TestAgent) node.agent()).durabilityRetryDelayMillis = 100;
             cluster.nodes(1, 2, 3).forEach(node -> assertEpochRejection(node, keys, 1, false));
-            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), to -> id(4).equals(to), TopologyChangeTest::isExclSyncPoint);
+            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), to -> id(4).equals(to), message -> message instanceof PreAccept && isForExclSyncPoint(message));
 
             cluster.nodes(1, 2, 3, 4, 5).forEach(node -> node.topology().reportTopology(topology2));
             cluster.nodes(4).forEach(node -> {
                 getUncheckedTimeout(node.topology().await(2, null), 5, TimeUnit.SECONDS);
                 MockTopologyService topologyService = (MockTopologyService) node.topology().topologyService();
                 getUncheckedTimeout(topologyService.ackFor(2).coordinate, 5, TimeUnit.SECONDS);
-                assertEpochRejection(node, keys, 1, false);  // shouldn't have received the sync point preaccept
+                assertEpochRejection(node, keys, 1, true);
             });
 
             cluster.nodes(2, 3).forEach(node -> {
@@ -232,15 +234,14 @@ public class TopologyChangeTest
                 assertEpochRejection(node, keys, 2, true);
             });
 
-            // node 4 shouldn't have up to date rejectBefore data
             cluster.nodes(4).forEach(node -> {
                 MockTopologyService topologyService = (MockTopologyService) node.topology().topologyService();
                 getUncheckedTimeout(topologyService.ackFor(3).coordinate, 5, TimeUnit.SECONDS);
-                assertEpochRejection(node, keys, 1, false);  // shouldn't have received the sync point preaccept
-                assertEpochRejection(node, keys, 2, false);  // shouldn't have received the sync point preaccept
+                assertEpochRejection(node, keys, 1, true);
+                assertEpochRejection(node, keys, 2, true);
             });
 
-            // but if it tries to coordinate a txn with a txnid from epoch2 it should be rejected by the other nodes in the cluster
+            // A transaction from the previous epoch should be rejected.
             try
             {
                 AsyncChainUtils.getUninterruptibly(node4.coordinate(epoch2txnId, writeTxn(keys)), 5, TimeUnit.SECONDS);
@@ -325,40 +326,35 @@ public class TopologyChangeTest
      * bootstrapping nodes should not be able to coordinate if their bootstrap sync points don't reach a quorum
      */
     @Test
-    void lostBarrierTest()
+    void lostBarrierTest() throws Throwable
     {
         Keys keys = keys(150);
         Range range = range(100, 200);
         Topology topology1 = topology(1, shard(range, idList(1, 2, 3), idSet(1, 2)));
         Topology topology2 = topology(2, shard(range, idList(2, 3, 4), idSet(2, 3)));
-        Topology topology3 = topology(3, shard(range, idList(3, 4, 5), idSet(3, 4)));
         try (MockCluster cluster = MockCluster.builder()
-                .nodes(5)
+                .nodes(4)
                 .topology(topology1)
                 .build())
         {
             cluster.nodes(1, 2, 3).forEach(node -> assertEpochRejection(node, keys, 1, false));
-            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), to -> id(3).equals(to), TopologyChangeTest::isExclSyncPoint);
-            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), to -> id(4).equals(to), TopologyChangeTest::isExclSyncPoint);
+            CountDownLatch dropped = new CountDownLatch(1);
+            cluster.networkFilter.addFilter(Predicates.alwaysTrue(), Predicates.alwaysTrue(), message -> {
+                if (!isForExclSyncPoint(message))
+                    return false;
 
-            cluster.nodes(1, 2, 3, 4, 5).forEach(node -> node.topology().reportTopology(topology2));
-            cluster.nodes(   4).forEach(node -> {
-                getUncheckedTimeout(node.topology().await(2, null), 5, TimeUnit.SECONDS);
-                MockTopologyService topologyService = (MockTopologyService) node.topology().topologyService();
-                try
-                {
-                    AsyncChainUtils.getUninterruptibly(topologyService.ackFor(2).coordinate, 5, TimeUnit.SECONDS);
-                    Assertions.fail("Expected to timeout on node " + node.id());
-                }
-                catch (ExecutionException e)
-                {
-                    throw new RuntimeException(e);
-                }
-                catch (TimeoutException e)
-                {
-                    // expected
-                }
+                if (((Request) message).primaryTxnId().node.equals(id(4)))
+                    dropped.countDown();
+                return true;
             });
+
+            cluster.nodes(1, 2, 3, 4).forEach(node -> node.topology().reportTopology(topology2));
+            Node node = cluster.get(4);
+            getUncheckedTimeout(node.topology().await(2, null), 5, TimeUnit.SECONDS);
+            Assertions.assertTrue(dropped.await(5, TimeUnit.SECONDS), "No bootstrap sync point from node 4");
+            MockTopologyService topologyService = (MockTopologyService) node.topology().topologyService();
+            Assertions.assertThrows(TimeoutException.class,
+                                    () -> getUninterruptibly(topologyService.ackFor(2).coordinate, 5, TimeUnit.SECONDS));
         }
     }
 
