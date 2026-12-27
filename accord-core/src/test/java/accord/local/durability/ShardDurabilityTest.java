@@ -18,6 +18,8 @@
 
 package accord.local.durability;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Assertions;
@@ -58,9 +60,11 @@ import accord.utils.RandomSource;
 import accord.utils.async.AsyncChain;
 import accord.utils.async.AsyncChainUtils;
 import accord.utils.async.AsyncChains;
+import accord.utils.async.AsyncResult;
 
 import static accord.Utils.idList;
 import static accord.Utils.shard;
+import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
 
 public class ShardDurabilityTest
 {
@@ -114,6 +118,36 @@ public class ShardDurabilityTest
         while (view.advance())
             found |= !view.stopped() && "live".equals(view.requestedBy());
         Assertions.assertTrue(found, "live request was not scheduled");
+    }
+
+    @Test
+    public void testRequestForUnknownEpochGoesOnOnceItIsKnown() throws Throwable
+    {
+        Topology topology1 = new Topology(1, shard(ALL, idList(1, 2, 3)));
+        Topology topology2 = new Topology(2, shard(ALL, idList(1, 2, 3)));
+        try (MockCluster cluster = MockCluster.builder().nodes(3).topology(topology1).setFetchTopology(epoch -> topology2)
+                                              .agent(time -> new TestAgent(time)
+                                              {
+                                                  @Override
+                                                  public long retrySyncPointDelay(Node node, int attempt, TimeUnit units)
+                                                  {
+                                                      return units.convert(100, TimeUnit.MILLISECONDS);
+                                                  }
+                                              }).build())
+        {
+            Node node = cluster.get(1);
+            Ranges ranges = Ranges.single(ALL);
+            // it only starts at once if no other sync point is under way
+            List<AsyncResult<?>> requests = new ArrayList<>();
+            for (int i = 0; i < 20; i++)
+            {
+                requests.add(node.durability().sync("Test " + i, ExclusiveSyncPoint, TxnId.minForEpoch(2), ranges, SyncLocal.NoLocal, SyncRemote.Quorum, SyncReadable.UnknownReadable, 1, TimeUnit.MINUTES));
+                Thread.sleep(50);
+            }
+            cluster.nodes(1, 2, 3).forEach(n -> n.topology().reportTopology(topology2));
+            for (AsyncResult<?> request : requests)
+                AsyncChainUtils.getUninterruptibly(request, 30, TimeUnit.SECONDS);
+        }
     }
 
     @Test
