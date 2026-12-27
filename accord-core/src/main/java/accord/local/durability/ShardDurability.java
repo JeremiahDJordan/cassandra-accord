@@ -115,7 +115,7 @@ public class ShardDurability
          * toIndex: the cycle index limit we are permitted to visit; this is bumped on a schedule for pacing
          */
         int activeIndex, nextIndex, nextToIndex, cycleLength;
-        int currentSplits, maxSplits;
+        int currentSplits, maxSplits, requestSplits = 1;
 
         long lastStartedAtMicros;
         long cycleStartedAtMicros;
@@ -359,7 +359,12 @@ public class ShardDurability
             boolean collision = failure instanceof Preempted || failure instanceof Invalidated;
             if (!collision)
                 successesSinceTimeout = 0;
-            if (!collision && currentSplits < maxSplits)
+            if (!collision && activeRequest != null)
+            {
+                requestSplits = Math.min(requestSplits * 2, maxSplits);
+                logger.info("Increased numberOfSplits for requests to {} for shard {}", requestSplits, shard.range);
+            }
+            else if (!collision && currentSplits < maxSplits)
             {
                 currentSplits = Math.min(currentSplits * 2, maxSplits);
                 logger.info("Increased numberOfSplits to {} for shard {}", currentSplits, shard.range);
@@ -423,7 +428,7 @@ public class ShardDurability
             }
 
             ShardDistributor distributor = node.commandStores().shardDistributor();
-            Ranges ranges = distributor.selectFirstSubRanges(shard.range, active, currentSplits);
+            Ranges ranges = distributor.selectFirstSubRanges(shard.range, active, activeRequest == null ? currentSplits : requestSplits);
 
             lastStartedAtMicros = node.elapsed(MICROSECONDS);
             long minEpoch = 0;
