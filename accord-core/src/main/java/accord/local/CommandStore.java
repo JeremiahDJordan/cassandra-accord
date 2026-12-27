@@ -411,6 +411,9 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
 
     protected void unsafeAcceptNonDepsRequests(SafeCommandStore safeStore, Ranges accept)
     {
+        if (accept.isEmpty())
+            return;
+
         logger.info("{}: Accepting non-DEPS requests for {}", this, accept);
         Invariants.require(refuses != null && refuses.foldlWithDefault(accept, (v, a) -> v, null, null, v -> ALL != v) == ALL, "Not refusing %s", accept);
         refuses = ReducingRangeMap.merge(refuses, ReducingRangeMap.create(accept, Refuse.DEPS), Refuse::min);
@@ -418,6 +421,9 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
 
     protected void unsafeAcceptRequests(SafeCommandStore safeStore, Ranges accept)
     {
+        if (accept.isEmpty())
+            return;
+
         logger.info("{}: Accepting ALL requests for {}", this, accept);
         Invariants.require(refuses != null && refuses.foldlWithDefault(accept, (v, a) -> v, null, null, Objects::isNull) != null, "Not refusing %s", accept);
         refuses = ReducingRangeMap.merge(refuses, ReducingRangeMap.create(accept, NONE), (a, b) -> a == NONE || b == NONE || a == null || b == null ? null : a.max(b));
