@@ -19,12 +19,17 @@
 package accord.local;
 
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 
 import com.google.common.collect.Lists;
 import org.junit.jupiter.api.Test;
 
 import accord.api.Agent;
+import accord.api.DataStore;
+import accord.api.Journal;
+import accord.api.LocalListeners;
+import accord.api.ProgressLog;
 import accord.api.ProgressLog.NoOpProgressLog;
 import accord.api.Scheduler;
 import accord.coordinate.CoordinationAdapter;
@@ -32,7 +37,8 @@ import accord.impl.DefaultLocalListeners;
 import accord.impl.DefaultRemoteListeners;
 import accord.impl.DefaultTimeouts;
 import accord.impl.InMemoryCommandStore;
-import accord.impl.InMemoryCommandStores;
+import accord.impl.InMemorySafeCommand;
+import accord.impl.InMemorySafeCommandsForKey;
 import accord.impl.IntKey;
 import accord.impl.SizeOfIntersectionSorter;
 import accord.impl.TestAgent;
@@ -51,6 +57,7 @@ import accord.primitives.Range;
 import accord.primitives.RangeDeps;
 import accord.primitives.Ranges;
 import accord.primitives.Routable.Domain;
+import accord.primitives.RoutableKey;
 import accord.primitives.SaveStatus;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
@@ -66,6 +73,7 @@ import static accord.Utils.id;
 import static accord.Utils.writeTxn;
 import static accord.local.RedundantStatus.SomeStatus.GC_BEFORE_AND_LOCALLY_DURABLE;
 import static accord.local.RedundantStatus.SomeStatus.LOCALLY_APPLIED_ONLY;
+import static accord.local.RedundantStatus.SomeStatus.LOCALLY_WITNESSED_ONLY;
 import static accord.local.RedundantStatus.SomeStatus.LOG_INCOMPLETE_ONLY;
 import static accord.local.RedundantStatus.SomeStatus.LOG_UNAVAILABLE_ONLY;
 import static accord.local.RedundantStatus.SomeStatus.SHARD_APPLIED_ONLY;
@@ -103,12 +111,17 @@ public class RedundantBoundWaiterTest
     private static final Range FULL_RANGE = IntKey.range(0, 100);
     private static final Ranges FULL_RANGES = Ranges.single(FULL_RANGE);
     private static final Topology TOPOLOGY = TopologyFactory.toTopology(IDS, 3, FULL_RANGE);
+    private static final Ranges NO_LONGER_OWNED = Ranges.of(IntKey.range(50, 100));
     private static final FullRangeRoute ROUTE = FULL_RANGES.toRoute(IntKey.routing(50));
 
     /** the abandoned proposal: witnessed (so it is a dependency) but never decided */
     private static final TxnId DEP = syncPoint(1, 100, Txn.Kind.VisibilitySyncPoint);
     /** the rebootstrap's bound sync point, which took DEP as a dependency and is waiting for it locally */
     private static final TxnId WAITER = syncPoint(1, 200, Txn.Kind.ExclusiveSyncPoint);
+
+    private static final RedundantBefore REBUILT_BOUND = RedundantBefore.create(Ranges.of(IntKey.range(0, 50)), WAITER, LOG_INCOMPLETE_ONLY);
+    private static final RedundantBefore REBUILT_AND_APPLIED = RedundantBefore.merge(REBUILT_BOUND,
+                                                                                     RedundantBefore.create(NO_LONGER_OWNED, Long.MIN_VALUE, 1, syncPoint(1, 150, Txn.Kind.ExclusiveSyncPoint), LOCALLY_APPLIED_ONLY));
 
     private static TxnId syncPoint(long epoch, long hlc, Txn.Kind kind)
     {
@@ -230,14 +243,124 @@ public class RedundantBoundWaiterTest
         }
     }
 
+    /**
+     * The dependency covers a range that was rebuilt, and one that is no longer owned. The latter still has to be waited for.
+     */
+    @Test
+    public void waitingTransactionsAreTriedIfDependencyIsFaulty()
+    {
+        InMemoryCommandStore.Synchronized store = restarted(RedundantBefore.merge(REBUILT_BOUND, RedundantBefore.create(NO_LONGER_OWNED, Long.MIN_VALUE, 1, WAITER, LOCALLY_WITNESSED_ONLY)));
+        assertTrue(store.tryToExecuteListeningTxns(false).isSuccess());
+        assertTrue(isWaitingOnDep(store));
+    }
+
+    /**
+     * As above, but a later sync point has been applied for the range that is no longer owned.
+     */
+    @Test
+    public void dependencyThatIsPartlyRebuiltAndPartlyAppliedIsRemoved()
+    {
+        InMemoryCommandStore.Synchronized store = restarted(REBUILT_AND_APPLIED);
+        assertTrue(store.tryToExecuteListeningTxns(false).isSuccess());
+        assertFalse(isWaitingOnDep(store));
+    }
+
+    /**
+     * The dependency is known, but not what it is routed to, so nothing can be concluded from this either.
+     */
+    @Test
+    public void waitingTransactionsAreTriedIfFaultyDependencyHasNoFullRoute()
+    {
+        InMemoryCommandStore.Synchronized store = restarted(REBUILT_AND_APPLIED);
+        StoreParticipants participants = StoreParticipants.create(null, FULL_RANGES, null, null, FULL_RANGES, FULL_RANGES);
+        install(store, DEP, Command.NotDefined.notDefined(DEP, SaveStatus.NotDefined, NotDurable, participants, Ballot.ZERO));
+        inStore(store, ExecutionContext.unsequenced(DEP, "Register"), safeStore -> {
+            safeStore.registerListener(safeStore.unsafeTryGetNoCleanup(DEP), SaveStatus.Applied, WAITER);
+        });
+        assertTrue(store.tryToExecuteListeningTxns(false).isSuccess());
+        assertFalse(isWaitingOnDep(store));
+    }
+
+    @Test
+    public void waitingTransactionsAreTriedIfDependencyFailsToLoad()
+    {
+        TxnId invalidated = syncPoint(1, 90, Txn.Kind.ExclusiveSyncPoint), waiter = syncPoint(1, 250, Txn.Kind.ExclusiveSyncPoint);
+        InMemoryCommandStore.Synchronized store = restarted(RedundantBefore.create(FULL_RANGES, DEP, LOCALLY_WITNESSED_ONLY));
+        ((Uncached) store).failsToLoad = DEP;
+        install(store, invalidated, Command.Truncated.invalidated(invalidated, StoreParticipants.all(ROUTE, SaveStatus.Invalidated)));
+        install(store, waiter, stableWaitingOn(waiter, invalidated));
+        listenTo(store, waiter);
+
+        assertTrue(store.tryToExecuteListeningTxns(false).isSuccess());
+        assertTrue(isWaitingOnDep(store));
+        assertFalse(isWaitingOn(store, waiter, invalidated));
+    }
+
+    private static InMemoryCommandStore.Synchronized restarted(RedundantBefore redundantBefore)
+    {
+        InMemoryCommandStore.Synchronized store = createStore(Uncached::new);
+        install(store, DEP, preAccepted(DEP));
+        install(store, WAITER, stableWaitingOn(WAITER, DEP));
+        store.execute(() -> ((CommandStore) store).unsafeSetRedundantBefore(redundantBefore));
+        listenTo(store, WAITER);
+        return store;
+    }
+
+    private static void listenTo(InMemoryCommandStore.Synchronized store, TxnId txnId)
+    {
+        inStore(store, ExecutionContext.unsequenced(txnId, "Register"), safeStore -> {
+            safeStore.registerListener(safeStore.unsafeTryGetNoCleanup(txnId), SaveStatus.Applied, syncPoint(1, 300, Txn.Kind.ExclusiveSyncPoint));
+        });
+    }
+
     // -------- plumbing --------
+
+    /** Loads each dependency on its own, as a store does that has just been started */
+    private static class Uncached extends InMemoryCommandStore.Synchronized
+    {
+        TxnId failsToLoad;
+
+        Uncached(int id, NodeCommandStoreService node, Agent agent, DataStore store, ProgressLog.Factory progressLogFactory,
+                 LocalListeners.Factory listenersFactory, CommandStores.RangesForEpoch rangesForEpoch, Journal journal)
+        {
+            super(id, node, agent, store, progressLogFactory, listenersFactory, rangesForEpoch, journal);
+        }
+
+        @Override
+        protected InMemorySafeStore createSafeStore(ExecutionContext context, CommandsForRangeLoad load, Map<TxnId, InMemorySafeCommand> commands,
+                                                    Map<RoutableKey, InMemorySafeCommandsForKey> commandsForKey)
+        {
+            return new InMemorySafeStore(this, context, load, commands, commandsForKey)
+            {
+                @Override
+                protected InMemorySafeCommand getInternal(TxnId txnId)
+                {
+                    InMemorySafeCommand command = super.getInternal(txnId);
+                    if (command != null && txnId.equals(failsToLoad))
+                        throw new IllegalStateException("Failed to load " + txnId);
+                    return command;
+                }
+
+                @Override
+                protected InMemorySafeCommand ifLoadedInternal(TxnId txnId)
+                {
+                    return null;
+                }
+            };
+        }
+    }
 
     private static boolean isWaitingOnDep(InMemoryCommandStore.Synchronized store)
     {
-        Command command = store.commandIfPresent(WAITER).value();
+        return isWaitingOn(store, WAITER, DEP);
+    }
+
+    private static boolean isWaitingOn(InMemoryCommandStore.Synchronized store, TxnId waiter, TxnId dep)
+    {
+        Command command = store.commandIfPresent(waiter).value();
         if (command.hasBeen(accord.primitives.Status.Applied))
             return false;
-        return command.asCommitted().waitingOn().isWaitingOn(DEP);
+        return command.asCommitted().waitingOn().isWaitingOn(dep);
     }
 
     private static void install(InMemoryCommandStore.Synchronized store, TxnId txnId, Command command)
@@ -290,10 +413,15 @@ public class RedundantBoundWaiterTest
         LargeBitSet bits = new LargeBitSet(directRangeDeps.txnIdCount());
         bits.setRange(0, directRangeDeps.txnIdCount());
         return new Command.WaitingOn(accord.primitives.RoutingKeys.EMPTY, directRangeDeps,
-                                     new ImmutableBitSet(bits), new ImmutableBitSet(0));
+                                     new ImmutableBitSet(bits), new ImmutableBitSet(directRangeDeps.txnIdCount()));
     }
 
     private static InMemoryCommandStore.Synchronized createStore()
+    {
+        return createStore(InMemoryCommandStore.Synchronized::new);
+    }
+
+    private static InMemoryCommandStore.Synchronized createStore(CommandStore.Factory factory)
     {
         MockCluster.Clock clock = new MockCluster.Clock(100);
         Agent agent = new TestAgent(clock);
@@ -308,7 +436,8 @@ public class RedundantBoundWaiterTest
                              time -> new DefaultTimeouts(time, Runnable::run),
                              ignore -> ignore2 -> new NoOpProgressLog(),
                              DefaultLocalListeners.Factory::new,
-                             InMemoryCommandStores.Synchronized::new,
+                             (node0, agent0, store, random0, journal, distributor, progressLogs, listeners) ->
+                                 new CommandStores(node0, agent0, store, random0, journal, distributor, progressLogs, listeners, factory) {},
                              new CoordinationAdapter.DefaultFactory(),
                              DurableBefore.NOOP_PERSISTER,
                              new InMemoryJournal(ID1, random.fork()));
