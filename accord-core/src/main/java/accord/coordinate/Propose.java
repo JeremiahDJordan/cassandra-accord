@@ -105,6 +105,8 @@ abstract class Propose<R> extends AbstractCoordination<FullRoute<?>, R, AcceptRe
     @Override
     public void onSuccessInternal(Id from, int fromIndex, AcceptReply reply)
     {
+        if (txnId.isSyncPoint() && reply.outcome != AcceptOutcome.Success)
+            org.slf4j.LoggerFactory.getLogger("RXPROBE").info("NACK Accept {} from {}: {}", txnId, from, reply);
         switch (reply.outcome)
         {
             default: throw new AssertionError("Unhandled AcceptOutcome: " + reply.outcome());
