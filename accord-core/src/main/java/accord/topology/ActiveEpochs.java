@@ -230,11 +230,12 @@ public final class ActiveEpochs implements Iterable<ActiveEpoch>
             }
         }
 
-        Ranges cur = f.apply(epochs[i++], ranges);
-        Ranges report = epoch <= currentEpoch ? cur : ranges;
-        while (!cur.isEmpty() && i < epochs.length)
-            cur = f.apply(epochs[i++], cur);
-        return report;
+        Ranges report = f.apply(epochs[i], ranges);
+        // the epochs before don't have the ranges that were added in this one
+        Ranges earlier = report.without(epochs[i].addedRanges);
+        while (!earlier.isEmpty() && ++i < epochs.length)
+            earlier = f.apply(epochs[i], earlier).without(epochs[i].addedRanges);
+        return epoch <= currentEpoch ? report : ranges;
     }
 
     /**
