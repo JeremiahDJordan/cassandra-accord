@@ -403,9 +403,20 @@ public abstract class ReadData extends AbstractRequest<Participants<?>, ReadData
         if (!command.hasBeen(Status.PreApplied) || command.hasBeen(Status.Truncated))
             return true;
 
-        PartialTxn txn = partialTxn != null ? partialTxn : command.partialTxn();
         Participants<?> executes = command.participants().executes();
+        PartialTxn txn = partialTxn(command, executes);
         return txn == null || executes == null || txn.read().keys().intersects(executes);
+    }
+
+    /**
+     * The message can leave out what the coordinator expects us to have already
+     */
+    private PartialTxn partialTxn(Command command, @Nullable Participants<?> executes)
+    {
+        PartialTxn own = command.partialTxn();
+        if (partialTxn == null)
+            return own;
+        return own == null || executes == null || partialTxn.covers(executes) ? partialTxn : own;
     }
 
     @Override
@@ -561,7 +572,7 @@ public abstract class ReadData extends AbstractRequest<Participants<?>, ReadData
         // note: we DO NOT use stillExecutes() here, as we do not know what the remote replica requires
         StoreParticipants participants = command.participants();
         Participants<?> executes = nonNull(participants.executes());
-        PartialTxn read = partialTxn != null ? partialTxn : command.partialTxn();
+        PartialTxn read = partialTxn(command, executes);
         if (executes != participants.stillExecutes() && !txnId.isSystemTxn())
         {
             // if stillExecutes has been filtered, we may have also filtered
