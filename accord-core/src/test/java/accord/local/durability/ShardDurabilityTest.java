@@ -20,6 +20,9 @@ package accord.local.durability;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Assertions;
@@ -46,13 +49,17 @@ import accord.impl.mock.MockTopologyService;
 import accord.local.DurableBefore;
 import accord.local.Node;
 import accord.local.ShardDistributor;
+import accord.local.TimeService;
 import accord.local.UniqueTimeService.AtomicUniqueTime;
 import accord.local.durability.DurabilityService.SyncLocal;
 import accord.local.durability.DurabilityService.SyncReadable;
 import accord.local.durability.DurabilityService.SyncRemote;
+import accord.messages.Message;
+import accord.messages.PreAccept;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.TxnId;
+import accord.primitives.Unseekable;
 import accord.topology.Topology;
 import accord.utils.DefaultRandom;
 import accord.utils.QueueScheduler;
@@ -62,6 +69,8 @@ import accord.utils.async.AsyncChainUtils;
 import accord.utils.async.AsyncChains;
 import accord.utils.async.AsyncResult;
 
+import static accord.NetworkFilter.anyId;
+import static accord.NetworkFilter.isId;
 import static accord.Utils.idList;
 import static accord.Utils.shard;
 import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
@@ -126,14 +135,7 @@ public class ShardDurabilityTest
         Topology topology1 = new Topology(1, shard(ALL, idList(1, 2, 3)));
         Topology topology2 = new Topology(2, shard(ALL, idList(1, 2, 3)));
         try (MockCluster cluster = MockCluster.builder().nodes(3).topology(topology1).setFetchTopology(epoch -> topology2)
-                                              .agent(time -> new TestAgent(time)
-                                              {
-                                                  @Override
-                                                  public long retrySyncPointDelay(Node node, int attempt, TimeUnit units)
-                                                  {
-                                                      return units.convert(100, TimeUnit.MILLISECONDS);
-                                                  }
-                                              }).build())
+                                              .agent(ImpatientAgent::new).build())
         {
             Node node = cluster.get(1);
             Ranges ranges = Ranges.single(ALL);
@@ -220,6 +222,86 @@ public class ShardDurabilityTest
 
         runUntilAttempt(2);
         assertBackgroundIsActive(durability);
+    }
+
+    @Test
+    public void testRequestNeedsOneSyncPointForShard() throws Throwable
+    {
+        try (MockCluster cluster = MockCluster.builder().nodes(3).topology(new Topology(1, shard(ALL, idList(1, 2, 3)))).build())
+        {
+            Set<TxnId> syncPoints = ConcurrentHashMap.newKeySet();
+            cluster.networkFilter.addFilter(isId(idList(1)), anyId(), message -> {
+                if (isForRequest(message))
+                    syncPoints.add(((PreAccept) message).txnId);
+                return false;
+            });
+
+            AsyncChainUtils.getUninterruptibly(sync(cluster.get(1), ALL, SyncLocal.Self, SyncRemote.NoRemote), 30, TimeUnit.SECONDS);
+            Assertions.assertEquals(1, syncPoints.size());
+        }
+    }
+
+    @Test
+    public void testRequestSkipsWhatAnotherNodeHasCovered() throws Throwable
+    {
+        try (MockCluster cluster = MockCluster.builder().nodes(3).topology(new Topology(1, shard(ALL, idList(1, 2, 3))))
+                                              .agent(ImpatientAgent::new).build())
+        {
+            CountDownLatch asked = new CountDownLatch(1), covered = new CountDownLatch(1);
+            Set<TxnId> repeated = ConcurrentHashMap.newKeySet();
+            cluster.networkFilter.addFilter(isId(idList(1)), isId(idList(2, 3)), message -> {
+                if (!isForRequest(message))
+                    return false;
+                asked.countDown();
+                if (covered.getCount() > 0)
+                    return true;
+                if (((PreAccept) message).scope.intersects(Ranges.of(LOW)))
+                    repeated.add(((PreAccept) message).txnId);
+                return false;
+            });
+
+            AsyncResult<?> request = sync(cluster.get(1), ALL, SyncLocal.Self, SyncRemote.NoRemote);
+            Assertions.assertTrue(asked.await(10, TimeUnit.SECONDS));
+            AsyncChainUtils.getUninterruptibly(sync(cluster.get(2), LOW, SyncLocal.NoLocal, SyncRemote.All), 30, TimeUnit.SECONDS);
+            Assertions.assertFalse(request.isDone());
+            covered.countDown();
+
+            AsyncChainUtils.getUninterruptibly(request, 30, TimeUnit.SECONDS);
+            Assertions.assertTrue(repeated.isEmpty());
+        }
+    }
+
+    private static AsyncResult<?> sync(Node node, Range range, SyncLocal local, SyncRemote remote)
+    {
+        return node.durability().sync("Test", ExclusiveSyncPoint, Ranges.of(range), local, remote, SyncReadable.UnknownReadable, 30, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Those in the background are for an eighth of the shard
+     */
+    private static boolean isForRequest(Message message)
+    {
+        if (!(message instanceof PreAccept))
+            return false;
+
+        long size = 0;
+        for (Unseekable range : ((PreAccept) message).scope)
+            size += new IntKey.Splitter().sizeOf((Range) range);
+        return size > 13;
+    }
+
+    private static class ImpatientAgent extends TestAgent
+    {
+        ImpatientAgent(TimeService time)
+        {
+            super(time);
+        }
+
+        @Override
+        public long retrySyncPointDelay(Node node, int attempt, TimeUnit units)
+        {
+            return units.convert(100, TimeUnit.MILLISECONDS);
+        }
     }
 
     private static class RefusingAgent extends TestAgent

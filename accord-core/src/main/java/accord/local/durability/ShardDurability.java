@@ -116,6 +116,10 @@ public class ShardDurability
          */
         int activeIndex, nextIndex, nextToIndex, cycleLength;
         int currentSplits, maxSplits;
+        /**
+         * a user request starts with the whole shard, as somebody waits for it
+         */
+        int requestSplits = 1;
 
         long lastStartedAtMicros;
         long cycleStartedAtMicros;
@@ -277,6 +281,7 @@ public class ShardDurability
                         else logger.info("Successfully agreed RX requested by {} for {} with {}. Remaining ranges: {}.", requestedBy, ranges, success.syncId, active);
                         active = null;
                         activeRequest = null;
+                        if (index < 0) requestSplits = Math.max(1, requestSplits / 2);
                         updateActive();
                     }
                 }
@@ -359,7 +364,11 @@ public class ShardDurability
             boolean collision = failure instanceof Preempted || failure instanceof Invalidated;
             if (!collision)
                 successesSinceTimeout = 0;
-            if (!collision && currentSplits < maxSplits)
+            if (!collision && activeRequest != null)
+            {
+                requestSplits = Math.min(requestSplits * 2, maxSplits);
+            }
+            else if (!collision && currentSplits < maxSplits)
             {
                 currentSplits = Math.min(currentSplits * 2, maxSplits);
                 logger.info("Increased numberOfSplits to {} for shard {}", currentSplits, shard.range);
@@ -415,15 +424,19 @@ public class ShardDurability
 
             Invariants.require(scheduled == null);
             Invariants.require(active != null);
-            // nobody waits any more for a request that has timed out or was achieved in another way
-            if (activeRequest != null && activeRequest.isDone())
+            // nobody waits any more for a request that has timed out, or for what was achieved in another way
+            if (activeRequest != null)
             {
-                startNext();
-                return;
+                active = active.without(activeRequest.achieved());
+                if (activeRequest.isDone() || active.isEmpty())
+                {
+                    startNext();
+                    return;
+                }
             }
 
             ShardDistributor distributor = node.commandStores().shardDistributor();
-            Ranges ranges = distributor.selectFirstSubRanges(shard.range, active, currentSplits);
+            Ranges ranges = distributor.selectFirstSubRanges(shard.range, active, activeRequest != null ? requestSplits : currentSplits);
 
             lastStartedAtMicros = node.elapsed(MICROSECONDS);
             long minEpoch = 0;
