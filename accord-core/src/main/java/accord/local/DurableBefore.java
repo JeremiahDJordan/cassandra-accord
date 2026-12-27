@@ -18,16 +18,21 @@
 
 package accord.local;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.BiFunction;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import accord.api.RoutingKey;
 import accord.primitives.AbstractRanges;
+import accord.primitives.Range;
+import accord.primitives.Ranges;
 import accord.primitives.Routables;
 import accord.primitives.Status.Durability.HasOutcome;
 import accord.primitives.TxnId;
 import accord.primitives.Unseekables;
+import accord.topology.ActiveEpochs;
 import accord.utils.BTreeReducingRangeMap;
 import accord.utils.Invariants;
 import accord.utils.PersistentField;
@@ -192,6 +197,33 @@ public class DurableBefore extends BTreeReducingRangeMap<DurableBefore.Entry>
             else min = DurableBefore.Entry.min(min, e);
         }
         this.min = min;
+    }
+
+    /**
+     * The bounds for the ranges that aren't in any of {@code epochs}, for instance those of a dropped table, that keep them from
+     * holding back the minimum of the others, as no sync point moves them forward. All replicas have applied their transactions.
+     * If a range is added again, its new transactions are from a later epoch than any bound here.
+     */
+    DurableBefore forRemovedRanges(ActiveEpochs epochs)
+    {
+        DurableBefore.Entry min = null;
+        List<Range> removed = new ArrayList<>();
+        for (DurableBefore.Entry e : BTree.<DurableBefore.Entry>iterable(tree))
+        {
+            DurableBefore.Entry next = min == null ? e : DurableBefore.Entry.min(min, e);
+            if (next == min)
+                continue;
+
+            Range range = e.toPlainRange();
+            // a range with a later bound is about to be added
+            if (e.quorum.epoch() > epochs.epoch() || epochs.intersects(range)) min = next;
+            else removed.add(range);
+        }
+
+        if (min == null || removed.isEmpty())
+            return EMPTY;
+
+        return create(Ranges.of(removed.toArray(new Range[0])), min.quorum, min.universal);
     }
 
     public static DurableBefore create(AbstractRanges ranges, @Nonnull TxnId majority, @Nonnull TxnId universal)

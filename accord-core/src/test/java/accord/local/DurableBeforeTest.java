@@ -21,12 +21,76 @@ package accord.local;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import accord.api.MessageSink;
+import accord.impl.TestAgent;
+import accord.impl.mock.MockCluster;
+import accord.primitives.Range;
+import accord.primitives.Ranges;
+import accord.primitives.Routable;
+import accord.primitives.Txn;
+import accord.primitives.TxnId;
+import accord.utils.ThreadPoolScheduler;
+import accord.utils.async.AsyncChainUtils;
+
+import static accord.Utils.createNode;
+import static accord.Utils.id;
+import static accord.Utils.idList;
+import static accord.Utils.shard;
+import static accord.Utils.topology;
+import static accord.impl.IntKey.range;
+import static accord.primitives.Status.Durability.HasOutcome.None;
+import static accord.primitives.Status.Durability.HasOutcome.Universal;
+
 public class DurableBeforeTest extends AbstractDurableBeforeTest
 {
     @Test
     public void test()
     {
         super.test();
+    }
+
+    @Test
+    public void removedRangeDoesNotHoldBackMinimum() throws Exception
+    {
+        Range live = range(0, 100), dropped = range(100, 200), added = range(200, 300);
+        MockCluster.Clock clock = new MockCluster.Clock(100);
+        Node node = createNode(id(1), topology(1, shard(live, idList(1)), shard(dropped, idList(1))), new MessageSink.NoOpSink(), clock, new TestAgent(clock));
+        try
+        {
+            markDurable(node, dropped, 1);
+            node.topology().reportTopology(topology(2, shard(live, idList(1))));
+            markDurable(node, live, 2);
+            // a transaction of epoch 1 can still be open while the epoch is
+            Assertions.assertEquals(None, node.durableBefore().min(txnId(2, 1)));
+
+            node.topology().onEpochRetired(Ranges.of(live, dropped), 1);
+            markDurable(node, live, 2);
+            Assertions.assertEquals(Universal, node.durableBefore().min(txnId(2, 1)));
+            // the range has the bound itself, so the minimum is the same after a restart
+            Assertions.assertEquals(Universal, node.durableBefore().min(txnId(2, 1), Ranges.of(dropped)));
+
+            // a new range counts at once
+            node.topology().reportTopology(topology(3, shard(live, idList(1)), shard(added, idList(1))));
+            markDurable(node, live, 3);
+            Assertions.assertEquals(Universal, node.durableBefore().min(txnId(2, 1)));
+            Assertions.assertEquals(None, node.durableBefore().min(txnId(3, 1)));
+        }
+        finally
+        {
+            ((ThreadPoolScheduler) node.scheduler()).stop();
+            node.shutdown();
+        }
+    }
+
+    private static void markDurable(Node node, Range range, long epoch) throws Exception
+    {
+        TxnId bound = new TxnId(epoch, 10, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, id(1));
+        AsyncChainUtils.getUninterruptibly(node.markDurable(Ranges.of(range), bound, bound));
+    }
+
+    private static TxnId txnId(long epoch, long hlc)
+    {
+        return new TxnId(epoch, hlc, Txn.Kind.Write, Routable.Domain.Range, id(1));
     }
 
     @Override
