@@ -123,7 +123,8 @@ public class MaxConflicts extends BTreeReducingRangeMap<MaxConflicts.Entry>
             if (rejects(reject, txnId))
                 atLeast = atLeast.addFlag(REJECTED);
 
-            if (atLeast.compareSimultaneousEpochAndHlc(conflict) >= 0)
+            // zero also means that one has the higher epoch and the other the higher hlc, and we need both
+            if (atLeast.compareSimultaneousEpochAndHlc(conflict) > 0)
                 return atLeast;
 
             Timestamp result = Timestamp.mergeMax(atLeast, conflict);

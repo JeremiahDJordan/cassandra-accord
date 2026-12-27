@@ -274,4 +274,41 @@ public class TopologyChangeTest
             });
         }
     }
+
+    /**
+     * Only the coordinator of the write knows its epoch. The others have a conflict with a lower epoch but a higher hlc on
+     * another key of the later transaction.
+     */
+    @Test
+    void transactionExecutesAfterFinishedWriteOfNextEpoch() throws Throwable
+    {
+        Range range = range(100, 200);
+        Topology topology1 = topology(1, shard(range, idList(1, 2, 3), idSet(1, 2, 3)));
+        Topology topology2 = topology(2, shard(range, idList(1, 2, 3), idSet(1, 2, 3)));
+        try (MockCluster cluster = MockCluster.builder()
+                                              .nodes(3)
+                                              .topology(topology1)
+                                              .setFetchTopology(epoch -> topology2)
+                                              .build())
+        {
+            Node node1 = cluster.get(1), node2 = cluster.get(2), node3 = cluster.get(3);
+            long hlc = node1.now();
+            Keys keys = keys(101, 102);
+            getUninterruptibly(node2.coordinate(new TxnId(1, hlc + 2000, 0, Write, Key, node2.id()), writeTxn(keys(101))));
+
+            node1.topology().reportTopology(topology2);
+            TxnId writeId = new TxnId(2, hlc + 1000, 0, Write, Key, node1.id());
+            getUninterruptibly(node1.coordinate(writeId, writeTxn(keys(102))));
+            Assertions.assertEquals(1, node2.epoch());
+            Assertions.assertEquals(1, node3.epoch());
+
+            TxnId laterId = new TxnId(1, hlc + 3000, 0, Write, Key, node2.id());
+            cluster.networkFilter.addFilter(id(2)::equals, id(1)::equals, message -> message instanceof PreAccept && ((PreAccept) message).txnId.equals(laterId));
+            getUncheckedTimeout(node2.coordinate(laterId, writeTxn(keys)), 10, TimeUnit.SECONDS);
+            getUninterruptibly(node2.commandStores().forEach("Test", laterId, keys.toParticipants(), 1, 2, safeStore -> {
+                Timestamp executeAt = safeStore.ifInitialised(laterId).current().executeAt();
+                Assertions.assertTrue(executeAt.compareTo(writeId) > 0, executeAt::toString);
+            }));
+        }
+    }
 }
