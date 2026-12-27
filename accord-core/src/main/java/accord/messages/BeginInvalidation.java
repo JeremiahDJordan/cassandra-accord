@@ -54,6 +54,12 @@ public class BeginInvalidation extends ParticipantsRequest<Participants<?>, Begi
     }
 
     @Override
+    protected boolean abort(Refuse.MinMax refuses)
+    {
+        return refuses.max != Refuse.NONE;
+    }
+
+    @Override
     public Cancellable submit()
     {
         return node.commandStores().mapReduceConsume(txnId.epoch(), txnId.epoch(), this);

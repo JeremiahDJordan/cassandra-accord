@@ -42,9 +42,11 @@ import accord.local.SafeCommand;
 import accord.local.SafeCommandStore;
 import accord.messages.AbstractRequest;
 import accord.messages.Accept;
+import accord.messages.BeginInvalidation;
 import accord.messages.Callback;
 import accord.messages.Request;
 import accord.primitives.Keys;
+import accord.primitives.ProgressToken;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.Timestamp;
@@ -425,10 +427,7 @@ public class CoordinateTransactionTest
             Txn txn = writeTxn(keys);
             assertTrue(node.nextTxnId(txn).is(PrivilegedCoordinatorWithDeps));
 
-            // it only accepts all requests again after a visibility sync point
-            cluster.networkFilter.addFilter(isId(idList(1)), anyId(), message -> message instanceof AbstractRequest && ((AbstractRequest<?, ?>) message).txnId.is(VisibilitySyncPoint));
-            getUninterruptibly(node.commandStores().rebootstrap(node, BootstrapReason.LOG_INCOMPLETE).refusing, 30, TimeUnit.SECONDS);
-            spinUntilSuccess(() -> assertEquals(Refuse.DEPS, refuses(node, keys)), 90);
+            rebootstrapUntilItRefusesDepsRequests(cluster, node, keys);
             assertEquals(MockStore.RESULT, coordinateUnlessRejected(node, txn));
 
             // it needs three votes
@@ -466,5 +465,42 @@ public class CoordinateTransactionTest
                     throw e;
             }
         }
+    }
+
+    @Test
+    void replicaThatRefusesDepsRequestsDoesNotInvalidate() throws Throwable
+    {
+        Range range = range(0, 100);
+        try (MockCluster cluster = MockCluster.builder().nodes(5).topology(topology(1, shard(range, idList(1, 2, 3, 4, 5)))).build())
+        {
+            Node node1 = cluster.get(1);
+            Node node2 = cluster.get(2);
+            Keys keys = keys(10);
+            Txn txn = writeTxn(keys);
+            rebootstrapUntilItRefusesDepsRequests(cluster, node1, keys);
+            assertEquals(ProgressToken.INVALIDATED, invalidate(node2, node1.nextTxnId(txn), keys));
+
+            // each of the two steps needs three replicas
+            AtomicReference<Class<?>> dropped = new AtomicReference<>(BeginInvalidation.class);
+            cluster.networkFilter.addFilter(anyId(), isId(ids(4, 5)), message -> dropped.get().isInstance(message));
+            assertRefused(() -> invalidate(node2, node1.nextTxnId(txn), keys));
+            dropped.set(Accept.NotAccept.class);
+            assertRefused(() -> invalidate(node2, node1.nextTxnId(txn), keys));
+        }
+    }
+
+    private static Outcome invalidate(Node node, TxnId txnId, Keys keys) throws Throwable
+    {
+        AsyncResult.Settable<Outcome> result = AsyncResults.settable();
+        Invalidate.invalidate(node, txnId, keys.toParticipants(), result.settingCallback());
+        return getUninterruptibly(result, 30, TimeUnit.SECONDS);
+    }
+
+    // it only accepts all requests again after a visibility sync point
+    private static void rebootstrapUntilItRefusesDepsRequests(MockCluster cluster, Node node, Keys keys) throws Throwable
+    {
+        cluster.networkFilter.addFilter(node.id()::equals, anyId(), message -> message instanceof AbstractRequest && ((AbstractRequest<?, ?>) message).txnId.is(VisibilitySyncPoint));
+        getUninterruptibly(node.commandStores().rebootstrap(node, BootstrapReason.LOG_INCOMPLETE).refusing, 30, TimeUnit.SECONDS);
+        spinUntilSuccess(() -> assertEquals(Refuse.DEPS, refuses(node, keys)), 90);
     }
 }
