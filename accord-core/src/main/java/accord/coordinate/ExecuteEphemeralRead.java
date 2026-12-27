@@ -87,6 +87,13 @@ public class ExecuteEphemeralRead extends ReadCoordinator<Result, ReadReply>
         this.flags = flags;
     }
 
+    // nothing waits for an ephemeral read, so it can fail instead
+    @Override
+    protected boolean permitUnreadable(Id replica)
+    {
+        return false;
+    }
+
     @Override
     protected void startOnceInitialised()
     {

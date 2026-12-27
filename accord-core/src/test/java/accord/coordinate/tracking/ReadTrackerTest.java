@@ -395,7 +395,7 @@ public class ReadTrackerTest
     }
 
     @Test
-    void unreadableIsNotAskedForData()
+    void unreadableIsNotAskedIfNotPermitted()
     {
         Map<Id, NodeStatus> statuses = Map.of(ids[0], NodeStatus.UNREADABLE, ids[1], NodeStatus.UNREADABLE, ids[2], NodeStatus.UNREADABLE);
         Assertions.assertFalse(contacting(new ArrayList<>(), false, statuses).initialise(null));

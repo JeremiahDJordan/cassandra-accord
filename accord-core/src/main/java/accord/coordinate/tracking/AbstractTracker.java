@@ -198,8 +198,8 @@ public abstract class AbstractTracker<ST extends ShardTracker>
     }
 
     /**
-     * Whether to ask a replica that is {@link NodeStatus#UNREADABLE}, because we don't need data from it. A replica that has
-     * lost some of its log must fail a request that it can't answer because of that.
+     * Whether to ask a replica that is {@link NodeStatus#UNREADABLE}. A replica that has lost some of its log must fail a
+     * request that it can't answer because of that.
      */
     protected boolean permitUnreadable(Id replica)
     {
