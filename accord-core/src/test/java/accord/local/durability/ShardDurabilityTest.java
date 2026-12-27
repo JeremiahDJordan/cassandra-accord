@@ -18,308 +18,115 @@
 
 package accord.local.durability;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
-import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import accord.api.MessageSink;
-import accord.api.ProgressLog.NoOpProgressLog;
-import accord.api.Scheduler;
-import accord.coordinate.CoordinationAdapter;
-import accord.coordinate.Timeout;
-import accord.impl.DefaultLocalListeners;
-import accord.impl.DefaultRemoteListeners;
-import accord.impl.DefaultTimeouts;
-import accord.impl.InMemoryCommandStores;
 import accord.impl.IntKey;
-import accord.impl.SizeOfIntersectionSorter;
 import accord.impl.TestAgent;
-import accord.impl.basic.InMemoryJournal;
-import accord.impl.basic.PendingQueue;
-import accord.impl.basic.RandomDelayQueue;
 import accord.impl.mock.MockCluster;
-import accord.impl.mock.MockStore;
-import accord.impl.mock.MockTopologyService;
-import accord.local.DurableBefore;
 import accord.local.Node;
-import accord.local.ShardDistributor;
-import accord.local.UniqueTimeService.AtomicUniqueTime;
 import accord.local.durability.DurabilityService.SyncLocal;
-import accord.local.durability.DurabilityService.SyncReadable;
 import accord.local.durability.DurabilityService.SyncRemote;
+import accord.messages.Message;
+import accord.messages.PreAccept;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.TxnId;
-import accord.topology.Topology;
-import accord.utils.DefaultRandom;
-import accord.utils.QueueScheduler;
-import accord.utils.RandomSource;
-import accord.utils.async.AsyncChain;
-import accord.utils.async.AsyncChainUtils;
-import accord.utils.async.AsyncChains;
+import accord.primitives.Unseekable;
 import accord.utils.async.AsyncResult;
 
+import static accord.NetworkFilter.anyId;
+import static accord.NetworkFilter.isId;
 import static accord.Utils.idList;
-import static accord.Utils.shard;
+import static accord.impl.IntKey.range;
+import static accord.local.durability.DurabilityService.SyncReadable.UnknownReadable;
 import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
+import static accord.topology.TopologyUtils.topology;
+import static accord.utils.async.AsyncChainUtils.getUninterruptibly;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class ShardDurabilityTest
 {
-    private static final Node.Id ID1 = new Node.Id(1);
-    private static final Range ALL = IntKey.range(0, 100);
-    private static final Range LOW = IntKey.range(0, 50);
-    private static final Range HIGH = IntKey.range(50, 100);
-
-    private final RefusingAgent agent = new RefusingAgent();
-    private final PendingQueue queue = new RandomDelayQueue(new DefaultRandom(1));
+    private static final IntKey.Splitter SPLITTER = new IntKey.Splitter();
+    private static final Ranges ALL = Ranges.of(range(0, 800));
 
     @Test
-    public void testSchedulerOfReturningShardKeepsRunning()
+    void requestNeedsOneSyncPointForAShard() throws Exception
     {
-        Topology whole = new Topology(1, shard(ALL, idList(1, 2, 3)));
-        Node node = createNode(whole, new TestAgent(new MockCluster.Clock(100)), Scheduler.NEVER_RUN_SCHEDULED);
-        ShardDurability durability = new ShardDurability(node);
-        durability.updateTopology(whole);
-        durability.updateTopology(new Topology(2, shard(LOW, idList(1, 2, 3)), shard(HIGH, idList(1, 2, 3))));
-        durability.updateTopology(new Topology(3, shard(ALL, idList(1, 2, 3))));
-
-        ShardDurability.ImmutableView view = durability.immutableView();
-        boolean found = false;
-        while (view.advance())
+        try (MockCluster cluster = startCluster())
         {
-            if (!view.shard().range.equals(ALL))
-                continue;
-            found = true;
-            Assertions.assertFalse(view.stopping(), "scheduler for " + ALL + " is stopping");
-        }
-        Assertions.assertTrue(found);
-    }
+            Set<TxnId> syncPoints = ConcurrentHashMap.newKeySet();
+            cluster.networkFilter.addFilter(isId(idList(1)), anyId(), message -> {
+                if (isForRequest(message))
+                    syncPoints.add(((PreAccept) message).txnId);
+                return false;
+            });
 
-    @Test
-    public void testAdhocRequestAfterSchedulerStopped()
-    {
-        Topology topology = new Topology(1, shard(ALL, idList(1, 2, 3)));
-        Node node = createNode(topology, new TestAgent(new MockCluster.Clock(100)), Scheduler.NEVER_RUN_SCHEDULED);
-        ShardDurability durability = new ShardDurability(node);
-        durability.start();
-
-        // a finished request leaves a stopped adhoc scheduler registered: Scheduler.NEVER_RUN_SCHEDULED never runs its removal
-        durability.request(timedOut("first"));
-        ShardDurability.ImmutableView view = durability.immutableView();
-        Assertions.assertTrue(view.advance());
-        Assertions.assertTrue(view.stopped(), "adhoc scheduler did not stop after its only request finished");
-
-        durability.request(request("live"));
-        view = durability.immutableView();
-        boolean found = false;
-        while (view.advance())
-            found |= !view.stopped() && "live".equals(view.requestedBy());
-        Assertions.assertTrue(found, "live request was not scheduled");
-    }
-
-    @Test
-    public void testRequestForUnknownEpochGoesOnOnceItIsKnown() throws Throwable
-    {
-        Topology topology1 = new Topology(1, shard(ALL, idList(1, 2, 3)));
-        Topology topology2 = new Topology(2, shard(ALL, idList(1, 2, 3)));
-        try (MockCluster cluster = MockCluster.builder().nodes(3).topology(topology1).setFetchTopology(epoch -> topology2)
-                                              .agent(time -> new TestAgent(time)
-                                              {
-                                                  @Override
-                                                  public long retrySyncPointDelay(Node node, int attempt, TimeUnit units)
-                                                  {
-                                                      return units.convert(100, TimeUnit.MILLISECONDS);
-                                                  }
-                                              }).build())
-        {
-            Node node = cluster.get(1);
-            Ranges ranges = Ranges.single(ALL);
-            // it only starts at once if no other sync point is under way
-            List<AsyncResult<?>> requests = new ArrayList<>();
-            for (int i = 0; i < 20; i++)
-            {
-                requests.add(node.durability().sync("Test " + i, ExclusiveSyncPoint, TxnId.minForEpoch(2), ranges, SyncLocal.NoLocal, SyncRemote.Quorum, SyncReadable.UnknownReadable, 1, TimeUnit.MINUTES));
-                Thread.sleep(50);
-            }
-            cluster.nodes(1, 2, 3).forEach(n -> n.topology().reportTopology(topology2));
-            for (AsyncResult<?> request : requests)
-                AsyncChainUtils.getUninterruptibly(request, 30, TimeUnit.SECONDS);
+            getUninterruptibly(sync(cluster.get(1), ALL, SyncLocal.Self, SyncRemote.NoRemote), 30, TimeUnit.SECONDS);
+            assertEquals(1, syncPoints.size());
         }
     }
 
     @Test
-    public void testRequestDoesNotWaitForBackoffOfBackgroundSyncPoint()
+    void requestSkipsWhatAnotherNodeHasCovered() throws Exception
     {
-        ShardDurability durability = createDurability();
-        agent.refuse = 1;
-        runUntilAttempt(1);
-        Assertions.assertNull(requestedBy(durability));
-
-        durability.request(request("live"));
-        Assertions.assertEquals("live", requestedBy(durability));
-        Assertions.assertEquals(2, agent.attempts);
-
-        // the next attempt of the background one must not come in between
-        run(TimeUnit.MINUTES.toMillis(5));
-        Assertions.assertEquals("live", requestedBy(durability));
-        Assertions.assertEquals(2, agent.attempts);
-    }
-
-    @Test
-    public void testWaitingRequestStartsWhenBackgroundSyncPointFails()
-    {
-        ShardDurability durability = createDurability();
-        // the first background sync point goes before the request
-        agent.refuse = 1;
-        durability.request(request("live"));
-        Assertions.assertEquals("live", requestedBy(durability));
-        Assertions.assertEquals(2, agent.attempts);
-    }
-
-    @Test
-    public void testFinishedRequestIsNotRetried()
-    {
-        ShardDurability durability = createDurability();
-        // the background sync point fails first, then that of the request, which times out meanwhile
-        DurabilityRequest request = request("first");
-        agent.refuse = 2;
-        agent.onLastRefusal = request::timeout;
-        durability.request(request);
-        assertBackgroundIsActive(durability);
-        Assertions.assertEquals(3, agent.attempts);
-    }
-
-    @Test
-    public void testRequestThatFinishesDuringItsBackoffIsNotRetried()
-    {
-        ShardDurability durability = createDurability();
-        DurabilityRequest request = request("first");
-        agent.refuse = 2;
-        durability.request(request);
-        Assertions.assertEquals("first", requestedBy(durability));
-
-        request.timeout();
-        runUntilAttempt(3);
-        assertBackgroundIsActive(durability);
-    }
-
-    @Test
-    public void testFinishedRequestDoesNotEndBackoffOfBackgroundSyncPoint()
-    {
-        ShardDurability durability = createDurability();
-        agent.refuse = 1;
-        runUntilAttempt(1);
-
-        DurabilityRequest request = request("first");
-        request.timeout();
-        durability.request(request);
-        Assertions.assertEquals(1, agent.attempts);
-
-        runUntilAttempt(2);
-        assertBackgroundIsActive(durability);
-    }
-
-    private static class RefusingAgent extends TestAgent
-    {
-        int attempts, refuse;
-        Runnable onLastRefusal = () -> {};
-
-        RefusingAgent()
+        Ranges covered = Ranges.of(range(0, 400));
+        try (MockCluster cluster = startCluster())
         {
-            super(new MockCluster.Clock(100));
-        }
+            CountDownLatch asked = new CountDownLatch(1);
+            CountDownLatch coveredByOther = new CountDownLatch(1);
+            Set<TxnId> repeated = ConcurrentHashMap.newKeySet();
+            cluster.networkFilter.addFilter(isId(idList(1)), isId(idList(2, 3)), message -> {
+                if (!isForRequest(message))
+                    return false;
+                asked.countDown();
+                if (coveredByOther.getCount() > 0)
+                    return true;
+                if (((PreAccept) message).scope.intersects(covered))
+                    repeated.add(((PreAccept) message).txnId);
+                return false;
+            });
 
-        @Override
-        public AsyncChain<TxnId> awaitStaleId(Node node, TxnId staleId, boolean isRequested)
-        {
-            ++attempts;
-            if (refuse == 0)
-                return super.awaitStaleId(node, staleId, isRequested);
+            ((TestAgent) cluster.get(1).agent()).retrySyncPointDelaySeconds = 1;
+            AsyncResult<?> request = sync(cluster.get(1), ALL, SyncLocal.Self, SyncRemote.NoRemote);
+            assertTrue(asked.await(10, TimeUnit.SECONDS));
+            getUninterruptibly(sync(cluster.get(2), covered, SyncLocal.NoLocal, SyncRemote.All), 30, TimeUnit.SECONDS);
+            assertFalse(request.isDone());
+            coveredByOther.countDown();
 
-            if (--refuse == 0)
-                onLastRefusal.run();
-            return AsyncChains.failure(Timeout.unsafeTimeout(staleId, null));
+            getUninterruptibly(request, 30, TimeUnit.SECONDS);
+            assertTrue(repeated.isEmpty());
         }
     }
 
-    private void run(long millis)
+    private static MockCluster startCluster()
     {
-        long until = queue.nowInMillis() + millis;
-        while (queue.nowInMillis() < until)
-            ((Runnable) queue.poll()).run();
+        MockCluster cluster = MockCluster.builder().nodes(3).topology(topology(1, idList(1, 2, 3), ALL, 3)).build();
+        // only the first eighth of the shard in the background
+        for (Node node : cluster.nodes(1, 2, 3))
+            node.durability().shards().setShardCycleTime(1, TimeUnit.DAYS);
+        return cluster;
     }
 
-    private void runUntilAttempt(int attempt)
+    private static boolean isForRequest(Message message)
     {
-        while (agent.attempts < attempt)
-            ((Runnable) queue.poll()).run();
-        Assertions.assertEquals(attempt, agent.attempts);
+        if (!(message instanceof PreAccept))
+            return false;
+
+        long size = 0;
+        for (Unseekable range : ((PreAccept) message).scope)
+            size += SPLITTER.sizeOf((Range) range);
+        return size > 100;
     }
 
-    private ShardDurability createDurability()
+    private static AsyncResult<?> sync(Node node, Ranges ranges, SyncLocal local, SyncRemote remote)
     {
-        Topology topology = new Topology(1, shard(ALL, idList(1, 2, 3)));
-        ShardDurability durability = new ShardDurability(createNode(topology, agent, new QueueScheduler(ID1.id, queue)));
-        durability.updateTopology(topology);
-        durability.start();
-        return durability;
-    }
-
-    /**
-     * The part that failed first is tried again
-     */
-    private static void assertBackgroundIsActive(ShardDurability durability)
-    {
-        ShardDurability.ImmutableView view = durability.immutableView();
-        Assertions.assertTrue(view.advance());
-        Assertions.assertNull(view.requestedBy());
-        Assertions.assertNotNull(view.active());
-        Assertions.assertEquals(0, view.activeIndex());
-    }
-
-    private static Object requestedBy(ShardDurability durability)
-    {
-        ShardDurability.ImmutableView view = durability.immutableView();
-        Assertions.assertTrue(view.advance());
-        return view.requestedBy();
-    }
-
-    private static DurabilityRequest timedOut(String requestedBy)
-    {
-        DurabilityRequest request = request(requestedBy);
-        request.timeout();
-        return request;
-    }
-
-    private static DurabilityRequest request(String requestedBy)
-    {
-        DurabilityLevel level = new DurabilityLevel(SyncLocal.KnownToSelf, SyncRemote.NoRemote, SyncReadable.UnknownReadable, null);
-        return new DurabilityRequest(requestedBy, null, TxnId.NONE, Ranges.of(IntKey.range(10, 20)), level, 0, Long.MAX_VALUE);
-    }
-
-    private static Node createNode(Topology topology, TestAgent agent, Scheduler scheduler)
-    {
-        MockCluster.Clock clock = new MockCluster.Clock(100);
-        RandomSource random = new DefaultRandom();
-        MockStore store = new MockStore();
-        Node node = new Node(ID1, new MessageSink.NoOpSink(), new MockTopologyService(ignore -> null, topology),
-                             clock, new AtomicUniqueTime(clock),
-                             () -> store,
-                             new ShardDistributor.EvenSplit(1, ignore -> new IntKey.Splitter()),
-                             agent, random.fork(), scheduler,
-                             SizeOfIntersectionSorter.SUPPLIER, DefaultRemoteListeners::new,
-                             time -> new DefaultTimeouts(time, Runnable::run),
-                             ignore -> ignore2 -> new NoOpProgressLog(),
-                             DefaultLocalListeners.Factory::new,
-                             InMemoryCommandStores.Synchronized::new,
-                             new CoordinationAdapter.DefaultFactory(),
-                             DurableBefore.NOOP_PERSISTER,
-                             new InMemoryJournal(ID1, random.fork()));
-        AsyncChainUtils.awaitUninterruptibly(node.unsafeStart().chain());
-        node.topology().reportTopology(topology);
-        return node;
+        return node.durability().sync("test", ExclusiveSyncPoint, ranges, local, remote, UnknownReadable, 30, TimeUnit.SECONDS);
     }
 }

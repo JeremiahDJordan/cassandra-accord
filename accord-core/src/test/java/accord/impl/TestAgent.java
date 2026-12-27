@@ -53,6 +53,7 @@ public class TestAgent implements Agent, OwnershipEventListener
     private static final Logger logger = LoggerFactory.getLogger(TestAgent.class);
 
     public volatile long slowCoordinatorDelaySeconds = 1;
+    public volatile long retrySyncPointDelaySeconds = 60;
 
     public static class RethrowAgent extends TestAgent implements CoordinatorEventListener
     {
@@ -196,7 +197,7 @@ public class TestAgent implements Agent, OwnershipEventListener
     @Override
     public long retrySyncPointDelay(Node node, int attempt, TimeUnit units)
     {
-        return units.convert(1L, MINUTES);
+        return units.convert(retrySyncPointDelaySeconds, SECONDS);
     }
 
     @Override
