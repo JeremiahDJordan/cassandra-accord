@@ -34,11 +34,13 @@ import java.util.stream.IntStream;
 import javax.annotation.Nullable;
 
 import com.google.common.collect.AbstractIterator;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterators;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import accord.api.MessageSink;
+import accord.api.TopologyListener;
 import accord.burn.TopologyUpdates;
 import accord.impl.AbstractAsyncExecutor;
 import accord.impl.DefaultTimeouts;
@@ -395,6 +397,50 @@ public class TopologyManagerTest
         Assertions.assertTrue(service.active().hasEpoch(2));
         Assertions.assertTrue(service.active().hasEpoch(3));
         Assertions.assertTrue(service.active().hasEpoch(4));
+    }
+
+    @Test
+    void closedAndRetiredRangesAreReported()
+    {
+        Shard shard1 = shard(range(0, 100), idList(1, 2, 3), idSet(1, 2, 3));
+        Shard shard2 = shard(range(200, 300), idList(1, 2, 3), idSet(1, 2, 3));
+        Ranges earlier = Ranges.of(shard1.range), added = Ranges.of(shard2.range);
+        for (Ranges ranges : Arrays.asList(earlier, added, Ranges.of(shard1.range, shard2.range)))
+        {
+            TopologyManager tm = createTopologyManager();
+            Map<Long, Ranges> closed = new HashMap<>(), retired = new HashMap<>();
+            tm.addListener(new TopologyListener()
+            {
+                @Override
+                public void onEpochClosed(Ranges ranges, long epoch, @Nullable Topology topology)
+                {
+                    Assertions.assertNull(closed.put(epoch, ranges));
+                }
+
+                @Override
+                public void onEpochRetired(Ranges ranges, long epoch, @Nullable Topology topology)
+                {
+                    Assertions.assertNull(retired.put(epoch, ranges));
+                }
+            });
+            tm.reportTopology(topology(1, shard1));
+            tm.reportTopology(topology(2, shard1, shard2));
+            tm.reportTopology(topology(3, shard1, shard2));
+
+            for (int i = 0; i < 2; i++)
+            {
+                tm.onEpochClosed(ranges, 2);
+                Assertions.assertEquals(ImmutableMap.of(2L, ranges), closed);
+                Assertions.assertEquals(ranges, tm.active().ifExists(2).closed());
+                Assertions.assertEquals(ranges.without(added), tm.active().ifExists(1).closed());
+            }
+
+            for (int i = 0; i < 2; i++)
+            {
+                tm.onEpochRetired(ranges, 2);
+                Assertions.assertEquals(ImmutableMap.of(2L, ranges), retired);
+            }
+        }
     }
 
     @Test
