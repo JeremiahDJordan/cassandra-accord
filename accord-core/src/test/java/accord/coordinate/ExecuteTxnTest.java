@@ -74,15 +74,16 @@ public class ExecuteTxnTest
     }
 
     @Test
-    public void unreadableReplicasAreNotAskedForData()
+    public void unreadableReplicasExecuteWithRead() throws Exception
     {
-        assertExhausted(writeTxn(KEYS), idList());
+        execute(writeTxn(KEYS), idList());
     }
 
     @Test
     public void staleReplicasAreNotAsked()
     {
-        assertExhausted(BLIND_WRITE, idList(1, 2, 3));
+        ExecutionException e = Assertions.assertThrows(ExecutionException.class, () -> execute(writeTxn(KEYS), idList(1, 2, 3)));
+        Assertions.assertTrue(e.getCause() instanceof Exhausted, () -> e.getCause().toString());
     }
 
     @Test
@@ -100,12 +101,6 @@ public class ExecuteTxnTest
             node.coordinations().forEach(txnId, coordinations::add);
             Assertions.assertTrue(coordinations.stream().noneMatch(ExecuteTxn.class::isInstance), coordinations::toString);
         }
-    }
-
-    private static void assertExhausted(Txn txn, SortedArrayList<Id> stale)
-    {
-        ExecutionException e = Assertions.assertThrows(ExecutionException.class, () -> execute(txn, stale));
-        Assertions.assertTrue(e.getCause() instanceof Exhausted, () -> e.getCause().toString());
     }
 
     private static void execute(Txn txn, SortedArrayList<Id> stale) throws Exception
