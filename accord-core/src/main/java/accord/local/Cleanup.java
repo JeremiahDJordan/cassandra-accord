@@ -371,7 +371,8 @@ public enum Cleanup
         Participants<?> waitsOn = participants.waitsOn();
         if (waitsOn == null || waitsOn.isEmpty())
             return expungeIfFull(input, txnId);
-        return NO;
+        // partial records that didn't show when it applies may have been expunged, so we can't use what is left
+        return input.isFull() ? TRUNCATE_WITH_OUTCOME : NO;
     }
 
     public static Cleanup forOrdinal(int ordinal)
