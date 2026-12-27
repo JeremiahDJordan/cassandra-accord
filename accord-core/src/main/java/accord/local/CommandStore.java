@@ -620,6 +620,14 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
         return maxConflicts.get(txnId, keys);
     }
 
+    /**
+     * The latest transaction of any kind on the keys, i.e. including reads
+     */
+    public final Timestamp maxConflict(Routables<?> keys)
+    {
+        return maxConflicts.getAny(TxnId.NONE, keys);
+    }
+
     @Override
     public String toString()
     {
