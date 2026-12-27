@@ -172,6 +172,7 @@ public class DefaultProgressLog implements ProgressLog, Consumer<SafeCommandStor
     private boolean isAwaitingEpoch;
     private boolean processing;
     private int modeFlags;
+    private long catchUpSince;
 
     private volatile boolean stopped = true;
     private volatile int scheduled;
@@ -970,6 +971,8 @@ public class DefaultProgressLog implements ProgressLog, Consumer<SafeCommandStor
             return false;
 
         modeFlags |= TinyEnumSet.encode(flag);
+        if (flag == ModeFlag.CATCH_UP)
+            catchUpSince = node.now();
         if (flag == ModeFlag.HOME_EXPECTS_LOCALLY_APPLIED)
         {
             for (TxnState state : BTree.<TxnState>iterable(stateMap))
@@ -993,6 +996,14 @@ public class DefaultProgressLog implements ProgressLog, Consumer<SafeCommandStor
     public void unsetModeExclusive(ModeFlag flag)
     {
         modeFlags &= ~TinyEnumSet.encode(flag);
+    }
+
+    /**
+     * The coordinator of a later transaction may still be working on it
+     */
+    boolean isBeforeCatchUp(TxnId txnId)
+    {
+        return txnId.hlc() < catchUpSince;
     }
 
     boolean isCatchingUp()

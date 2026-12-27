@@ -72,7 +72,7 @@ public class TxnState extends WaitingState implements ExecutionContext
                 break;
             case Queued:
                 int attempts = updated == TxnStateKind.Home ? homeRunCounter() : waitingRunCounter();
-                if (owner.isCatchingUp() && attempts == 0)
+                if (owner.isCatchingUp() && attempts == 0 && (updated == TxnStateKind.Waiting || owner.isBeforeCatchUp(txnId)))
                 {
                     newDelay = 1;
                 }
