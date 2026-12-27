@@ -202,6 +202,8 @@ public class Recover extends AbstractCoordination<FullRoute<?>, Outcome, Recover
     {
         super.start();
         node.agent().coordinatorEvents().onRecoveryStarted(txnId, ballot);
+        if (txnId.isSyncPoint())
+            org.slf4j.LoggerFactory.getLogger("RXPROBE").info("RECOVER {} by {} ballot {} age {}us", txnId, node.id(), ballot, node.now() - txnId.hlc());
         contact((to, nodeStatus) -> nodeStatus.isUnableToCalculateDeps() ? null : new BeginRecovery(to, tracker.topologies(), txnId, committedExecuteAt, flags, txn, scope, ballot));
     }
 
