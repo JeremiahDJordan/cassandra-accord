@@ -22,6 +22,7 @@ import javax.annotation.Nullable;
 
 import accord.api.Data;
 import accord.local.Command;
+import accord.local.LogFaultException;
 import accord.local.Node;
 import accord.local.SafeCommandStore;
 import accord.primitives.Participants;
@@ -88,13 +89,14 @@ public class WaitUntilApplied extends ReadData
         return ReadType.waitUntilApplied;
     }
 
-    // we are counted as a replica of every epoch we execute in, so must report ranges we have lost by executeAtEpoch;
-    // not those lost before our own epoch, as we may refuse them until they retire, which needs our answer
+    // we haven't applied, so must not reply as if we only couldn't read, also for ranges we have lost by executeAtEpoch;
+    // but not for those lost before our own epoch, as we may refuse them until they retire, which needs our answer
     @Override
     protected CommitOrReadNack refuseInternal(SafeCommandStore safeStore)
     {
         long fromEpoch = (executeAt == null ? txnId : executeAt).epoch();
-        updateUnavailable(safeStore.ranges().allBetween(fromEpoch, executeAtEpoch));
+        if (safeStore.ranges().allBetween(fromEpoch, executeAtEpoch).intersects(scope))
+            throw new LogFaultException(toString());
         return null;
     }
 

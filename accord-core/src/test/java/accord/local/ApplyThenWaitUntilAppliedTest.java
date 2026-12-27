@@ -58,6 +58,7 @@ import static accord.Utils.shard;
 import static accord.Utils.topology;
 import static accord.impl.mock.MockStore.RESULT;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.isNull;
 
 /**
  * A sync point of epoch 1 executed in a later epoch, on a replica that gained the range in epoch 2
@@ -109,16 +110,18 @@ public class ApplyThenWaitUntilAppliedTest
     }
 
     /**
-     * a replica that refuses requests and loses the range in epoch 3 is still counted in epoch 2
+     * a replica that refuses requests hasn't applied the sync point, so it must not answer that it is only unavailable. If it loses
+     * the range in epoch 3 it is still counted in epoch 2
      */
     @Test
-    void unavailableWhenRefusingLostRange()
+    void failsWhenRefusing()
     {
         Node node = createNode4();
         CommandStore store = node.commandStores().all()[0];
         store.execute((ExecutionContext.Empty) () -> "Test", safeStore -> store.unsafeRefuseRequests(safeStore, RANGES));
+        assertRefused(node, SYNC_ID, 1, 2);
         node.topology().reportTopology(TOPOLOGY3);
-        Assertions.assertEquals(RANGES, process(node, SYNC_ID, 1, 3).unavailable);
+        assertRefused(node, SYNC_ID, 1, 3);
         // must not prevent epoch 2 from retiring
         assertAvailable(process(node, syncPoint(3, 400), 2, 3));
     }
@@ -145,6 +148,19 @@ public class ApplyThenWaitUntilAppliedTest
 
     private static ReadOk process(Node node, TxnId syncId, long minEpoch, long executeAtEpoch)
     {
+        ArgumentCaptor<Reply> reply = ArgumentCaptor.forClass(Reply.class);
+        Mockito.verify(send(node, syncId, minEpoch, executeAtEpoch)).reply(any(), any(), reply.capture(), any());
+        Assertions.assertTrue(reply.getValue() instanceof ReadOk, () -> String.valueOf(reply.getValue()));
+        return (ReadOk) reply.getValue();
+    }
+
+    private static void assertRefused(Node node, TxnId syncId, long minEpoch, long executeAtEpoch)
+    {
+        Mockito.verify(send(node, syncId, minEpoch, executeAtEpoch)).reply(any(), any(), isNull(), any(LogFaultException.class));
+    }
+
+    private static ReplyContext send(Node node, TxnId syncId, long minEpoch, long executeAtEpoch)
+    {
         FullRoute<?> route = RANGES.toRoute(IntKey.routing(50));
         PartialTxn txn = node.agent().emptySystemTxn(syncId.kind(), syncId.domain()).intersecting(route, true);
         PartialDeps deps = Deps.builder(true).add(RANGE, DEP).build().intersecting(route);
@@ -152,9 +168,6 @@ public class ApplyThenWaitUntilAppliedTest
         ReplyContext replyContext = Mockito.mock(ReplyContext.class);
         ApplyThenWaitUntilApplied.SerializerSupport.create(syncId, route, minEpoch, syncId, executeAtEpoch, route, txn, deps, null, RESULT)
                                                    .process(node, id(1), replyContext);
-        ArgumentCaptor<Reply> reply = ArgumentCaptor.forClass(Reply.class);
-        Mockito.verify(replyContext).reply(any(), any(), reply.capture(), any());
-        Assertions.assertTrue(reply.getValue() instanceof ReadOk, () -> String.valueOf(reply.getValue()));
-        return (ReadOk) reply.getValue();
+        return replyContext;
     }
 }
