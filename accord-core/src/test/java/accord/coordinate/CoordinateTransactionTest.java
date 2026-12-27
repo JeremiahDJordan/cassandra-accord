@@ -134,6 +134,7 @@ public class CoordinateTransactionTest
         try (MockCluster cluster = MockCluster.builder().nodes(5).topology(topology(1, shard(range, idList(1, 2, 3, 4, 5)))).build())
         {
             Node node = cluster.get(1);
+            getUninterruptibly(node.topology().active().getKnown(1).epochReady().coordinate, 30, TimeUnit.SECONDS);
             for (int i = 1; i <= 5; i++)
                 node.topology().onReadyToCoordinate(id(i), 1);
             Keys keys = keys(10);
