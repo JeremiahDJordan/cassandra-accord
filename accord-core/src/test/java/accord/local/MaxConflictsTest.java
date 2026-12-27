@@ -21,6 +21,14 @@ package accord.local;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import accord.api.RoutingKey;
+import accord.local.Node.Id;
+import accord.primitives.Routable.Domain;
+import accord.primitives.RoutingKeys;
+import accord.primitives.Timestamp;
+import accord.primitives.Txn.Kind;
+import accord.primitives.TxnId;
+
 public class MaxConflictsTest extends AbstractMaxConflictsTest
 {
     @Override
@@ -35,4 +43,23 @@ public class MaxConflictsTest extends AbstractMaxConflictsTest
         super.test();
     }
 
+    @Test
+    public void testHigherEpochAndHlcOnDifferentKeys()
+    {
+        RoutingKey a = key(0, 1), b = key(0, 2);
+        Timestamp higherHlc = Timestamp.fromValues(1, 200, new Id(2));
+        Timestamp higherEpoch = Timestamp.fromValues(2, 100, new Id(1));
+        testHigherEpochAndHlc(MaxConflicts.EMPTY.update(RoutingKeys.of(a), higherHlc, higherHlc).update(RoutingKeys.of(b), higherEpoch, higherEpoch), a, b);
+        testHigherEpochAndHlc(MaxConflicts.EMPTY.update(RoutingKeys.of(a), higherEpoch, higherEpoch).update(RoutingKeys.of(b), higherHlc, higherHlc), a, b);
+    }
+
+    private static void testHigherEpochAndHlc(MaxConflicts conflicts, RoutingKey a, RoutingKey b)
+    {
+        for (Kind kind : new Kind[] { Kind.Read, Kind.Write })
+        {
+            Timestamp maxConflict = conflicts.get(new TxnId(1, 300, kind, Domain.Key, new Id(2)), RoutingKeys.of(a, b));
+            Assertions.assertEquals(2, maxConflict.epoch());
+            Assertions.assertEquals(200, maxConflict.hlc());
+        }
+    }
 }
