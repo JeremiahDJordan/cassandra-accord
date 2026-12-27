@@ -32,6 +32,7 @@ import accord.local.SafeCommand;
 import accord.local.SafeCommandStore;
 import accord.primitives.Keys;
 import accord.primitives.Ranges;
+import accord.primitives.Timestamp;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
 
@@ -217,5 +218,21 @@ public class CoordinateTransactionTest
             listener.accept(safeStore, command);
             return true;
         };
+    }
+
+    @Test
+    void maxConflictIncludesReads() throws Throwable
+    {
+        try (MockCluster cluster = MockCluster.builder().nodes(3).replication(3).build())
+        {
+            Node node = cluster.get(1);
+            Keys keys = keys(10);
+            TxnId writeId = coordinate(node, 100, keys);
+            TxnId readId = new TxnId(writeId.epoch(), writeId.hlc() + 100, 0, Read, Key, node.id());
+            getUninterruptibly(CoordinateTransaction.coordinate(node, readId, new Txn.InMemory(keys, MockStore.read(keys), MockStore.QUERY)));
+
+            Timestamp maxConflict = getUninterruptibly(CoordinateMaxConflict.maxConflict(node, keys));
+            assertTrue(maxConflict.compareTo(readId) >= 0, maxConflict::toString);
+        }
     }
 }
