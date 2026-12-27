@@ -142,6 +142,7 @@ abstract class WaitingState extends HomeState
 
     private void set(@Nullable SafeCommandStore safeStore, DefaultProgressLog owner, BlockedUntil newQuerying, Progress newProgress)
     {
+        WaitingStateProbe.state(owner.commandStore.id(), txnId, newProgress, newQuerying, waitingRunCounter() > 0);
         encodedState &= SET_MASK;
         encodedState |= ((long) newQuerying.ordinal() << QUERYING_SHIFT) | ((long) newProgress.ordinal() << PROGRESS_SHIFT);
         updateScheduling(safeStore, owner, Waiting, newQuerying, newProgress);
@@ -980,6 +981,7 @@ abstract class WaitingState extends HomeState
 
     static void fetchRoute(DefaultProgressLog owner, BlockedUntil blockedUntil, TxnId txnId, Participants<?> contactable)
     {
+        WaitingStateProbe.label(owner.commandStore.id(), txnId, "fetchRoute " + blockedUntil);
         // TODO (desired): fetch only the route
         // we MUSt allocate before calling withEpoch to register cancellation, as async
         CallbackInvoker<BlockedUntil, Route<?>> invoker = invokeWaitingCallback(owner, txnId, blockedUntil, WaitingState::fetchRouteCallback);
@@ -988,6 +990,7 @@ abstract class WaitingState extends HomeState
 
     static void fetch(DefaultProgressLog owner, BlockedUntil querying, TxnId txnId, Infer.InvalidIf invalidIf, Timestamp executeAt, Route<?> slicedRoute, Route<?> fetchRoute, Route<?> maxRoute)
     {
+        WaitingStateProbe.label(owner.commandStore.id(), txnId, (fetchRoute.isHomeKeyOnlyRoute() ? "fetch(home) " : "fetch(own) ") + querying);
         Invariants.require(!slicedRoute.isEmpty());
         // we MUSt allocate before calling withEpoch to register cancellation, as async
         CallbackInvoker<BlockedUntil, FetchData.FetchResult> invoker = invokeWaitingCallback(owner, txnId, querying, WaitingState::fetchCallback);
@@ -1009,6 +1012,7 @@ abstract class WaitingState extends HomeState
 
     void await(DefaultProgressLog owner, BlockedUntil blockedUntil, TxnId txnId, Timestamp executeAt, Route<?> route, int callbackId, Callback<BlockedUntil, AsynchronousAwait.SynchronousResult> callback, @Nullable Tracing tracing)
     {
+        WaitingStateProbe.label(owner.commandStore.id(), txnId, (callbackId == AWAITING_HOME_KEY_CALLBACKID ? "await(home) " : "await(own) ") + blockedUntil);
         long epoch = blockedUntil.fetchEpoch(txnId, executeAt);
         Await.Until awaitUntil = blockedUntil.toAwait();
         // we MUST allocate the invoker before invoking withEpoch as this may be asynchronous and we must first register our callback for cancellation
