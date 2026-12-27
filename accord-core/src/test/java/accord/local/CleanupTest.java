@@ -20,8 +20,13 @@ package accord.local;
 
 import org.junit.jupiter.api.Test;
 
+import accord.api.Result.PersistableResult;
+import accord.impl.CommandChange;
+import accord.impl.CommandChange.Field;
 import accord.local.RedundantStatus.SomeStatus;
 import accord.primitives.FullKeyRoute;
+import accord.primitives.Keys;
+import accord.primitives.PartialDeps;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.Routable;
@@ -31,17 +36,23 @@ import accord.primitives.Status.Durability;
 import accord.primitives.Timestamp;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
+import accord.primitives.Writes;
+import accord.utils.ImmutableBitSet;
 import org.assertj.core.api.Assertions;
 
 import static accord.impl.IntKey.range;
 import static accord.impl.IntKey.routing;
+import static accord.impl.mock.MockStore.RESULT;
 import static accord.local.Cleanup.Input.FULL;
 import static accord.local.Cleanup.Input.PARTIAL;
 import static accord.local.RedundantStatus.SomeStatus.GC_BEFORE_AND_LOCALLY_DURABLE;
+import static accord.local.RedundantStatus.SomeStatus.LOCALLY_APPLIED_ONLY;
 import static accord.local.RedundantStatus.SomeStatus.LOG_INCOMPLETE_ONLY;
 import static accord.local.RedundantStatus.SomeStatus.LOG_UNAVAILABLE_ONLY;
+import static accord.local.RedundantStatus.SomeStatus.SHARD_APPLIED_ONLY;
 import static accord.local.RedundantStatus.SomeStatus.UNREADY_ONLY;
 import static accord.primitives.Status.Durability.NotDurable;
+import static accord.primitives.Timestamp.Flag.SHARD_BOUND;
 
 /**
  * The log-fault branch of {@link Cleanup}.  A fault means only that an absent or undecided record may be
@@ -134,6 +145,69 @@ public class CleanupTest
         Assertions.assertThatThrownBy(() -> cleanup(FULL, redundantBefore, SaveStatus.PreAccepted))
                   .isInstanceOf(LogFaultException.class);
         Assertions.assertThat(cleanup(FULL, redundantBefore, SaveStatus.Stable)).isEqualTo(Cleanup.NO);
+    }
+
+    @Test
+    public void recordIsTruncatedOnceItsPartsCanBeExpunged()
+    {
+        // LEFT is owned, RIGHT was lost in epoch 3. The bound is from a later epoch, but the transaction applies after its hlc
+        TxnId bound = new TxnId(3, 90, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, Node.Id.NONE).addFlag(SHARD_BOUND);
+        RedundantBefore redundantBefore = RedundantBefore.merge(RedundantBefore.create(Ranges.of(LEFT), 1, Long.MAX_VALUE, bound, GC_BEFORE_AND_LOCALLY_DURABLE),
+                                                                RedundantBefore.create(Ranges.of(RIGHT), 1, 3, bound, LOCALLY_APPLIED_ONLY));
+        redundantBefore = RedundantBefore.merge(redundantBefore, RedundantBefore.create(Ranges.of(RIGHT), 1, 3, bound, SHARD_APPLIED_ONLY));
+        TxnId txnId = new TxnId(1, 100, 0, Txn.Kind.Write, Routable.Domain.Key, TxnId.Cardinality.SingleKey, new Node.Id(1));
+        for (int key : new int[] { 10, 100 })
+        {
+            StoreParticipants participants = StoreParticipants.all(RoutingKeys.of(routing(key)).toRoute(routing(key)));
+            Assertions.assertThat(Cleanup.shouldCleanup(PARTIAL, txnId, null, SaveStatus.Stable, NotDurable, participants, redundantBefore, DurableBefore.EMPTY))
+                      .isEqualTo(Cleanup.EXPUNGE);
+
+            // the part with the dependencies is gone
+            Writes writes = new Writes(txnId, EXECUTE_AT, Keys.EMPTY, null);
+            Record rest = new Record(txnId, participants, SaveStatus.Applied, EXECUTE_AT, writes, RESULT);
+            rest.setWaitingOn();
+            rest.maybeCleanup(true, FULL, redundantBefore, DurableBefore.EMPTY);
+            Command command = rest.construct(redundantBefore);
+            Assertions.assertThat(command.saveStatus()).isEqualTo(SaveStatus.TruncatedApplyWithOutcome);
+            Assertions.assertThat(command.writes()).isEqualTo(writes);
+            Assertions.assertThat(command.result()).isEqualTo(RESULT);
+        }
+    }
+
+    private static class Record extends CommandChange.Builder
+    {
+        Record(StoreParticipants participants, SaveStatus saveStatus, Timestamp executeAt, Writes writes, PersistableResult result)
+        {
+            this(TXN_ID, participants, saveStatus, executeAt, writes, result);
+        }
+
+        Record(TxnId txnId, StoreParticipants participants, SaveStatus saveStatus, Timestamp executeAt, Writes writes, PersistableResult result)
+        {
+            super(txnId);
+            this.participants = set(Field.PARTICIPANTS, participants);
+            this.saveStatus = set(Field.SAVE_STATUS, saveStatus);
+            this.executeAt = set(Field.EXECUTE_AT, executeAt);
+            this.writes = set(Field.WRITES, writes);
+            this.result = set(Field.RESULT, result);
+        }
+
+        void setWaitingOn()
+        {
+            waitingOn = set(Field.WAITING_ON, new CommandChange.WaitingOnBitSets(new ImmutableBitSet(1), null));
+        }
+
+        private <T> T set(Field field, T value)
+        {
+            if (value != null)
+                flags = CommandChange.setChanged(field, flags);
+            return value;
+        }
+
+        @Override
+        public PartialDeps partialDeps()
+        {
+            return (PartialDeps) partialDeps;
+        }
     }
 
     private static SomeStatus with(SomeStatus a, SomeStatus b)
