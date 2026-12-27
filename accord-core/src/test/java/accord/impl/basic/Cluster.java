@@ -736,6 +736,13 @@ public class Cluster
             }, 5L, SECONDS);
 
             Scheduled reconfigure = clusterScheduler.recurring(topologyRandomizer::maybeUpdateTopology, 1, SECONDS);
+            boolean repeatTopologies = random.decide(0.25f);
+            if (repeatTopologies)
+            {
+                RandomSource noticeRandom = random.fork();
+                topologyUpdates.delayNotices(() -> noticeRandom.nextInt(200));
+            }
+            Scheduled repeatTopology = repeatTopologies ? clusterScheduler.recurring(topologyRandomizer::maybeRepeatTopology, 100, MILLISECONDS) : null;
 
             Purge purge = new Purge(clusterScheduler, random, nodesList, nodeMap, journalMap);
 
@@ -827,6 +834,8 @@ public class Cluster
 
             Runnable stop = () -> {
                 reconfigure.cancel();
+                if (repeatTopology != null)
+                    repeatTopology.cancel();
                 durabilityServices.forEach(DurabilityService::stop);
                 purge.cancel();
                 restart.cancel();
