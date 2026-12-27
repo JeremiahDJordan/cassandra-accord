@@ -301,41 +301,50 @@ class Bootstrap
     {
         TxnId min = this.min = new TxnId(minEpoch, minHlc, ExclusiveSyncPoint, Domain.Range, node.id());
         MaxConflicts upsertMaxConflicts = MaxConflicts.create(allValid, MaxConflicts.Entry.create(min, min, min));
-        node.durability().sync(description, null, min, allValid, null, SortedArrayList.ofSorted(node.id()), NoLocal, MinorityQuorumAndWaitedForAll, KnownReadable, 1L, TimeUnit.HOURS)
-            .invoke((ready, fail) -> {
-                if (fail != null)
+        AsyncResult<DurabilityResults> sync;
+        try
+        {
+            sync = node.durability().sync(description, null, min, allValid, null, SortedArrayList.ofSorted(node.id()), NoLocal, MinorityQuorumAndWaitedForAll, KnownReadable, 1L, TimeUnit.HOURS);
+        }
+        catch (Throwable t)
+        {
+            commandStore.agent().ownershipEvents().onFailedBootstrap(attempt, "EnsureQuorum", allValid, () -> withQuorumBound(attempt + 1, refusing), doNotRetry(t), t);
+            return;
+        }
+
+        sync.invoke((ready, fail) -> {
+            if (fail != null)
+            {
+                commandStore.agent().ownershipEvents().onFailedBootstrap(attempt, "EnsureQuorum", allValid, () -> withQuorumBound(attempt + 1, refusing), doNotRetry(fail), fail);
+                return;
+            }
+
+            commandStore.execute((Empty)() -> description, safeStore -> {
+                //noinspection SillyAssignment,DataFlowIssue
+                safeStore = safeStore;
+                // TODO (required): to guarantee we cannot break quorum, we should FIRST obtain a visibility sync point we can apply, or even make it part of the sync()
+                safeStore.upsertRedundantBefore(bounds(ready));
+                if (refusing)
                 {
-                    commandStore.agent().ownershipEvents().onFailedBootstrap(attempt, "EnsureQuorum", allValid, () -> withQuorumBound(attempt + 1, refusing), doNotRetry(fail), fail);
-                    return;
+                    commandStore.unsafeAcceptNonDepsRequests(safeStore, allValid);
+                    notRefusing.trySuccess(null);
                 }
+                commandStore.unsafeSetMaxConflicts(commandStore.unsafeGetMaxConflicts().update(upsertMaxConflicts));
+                commandStore.readyToCoordinate(allValid, epoch)
+                            .invoke(coordinate.settingCallback())
+                            .invokeIfSuccess(() -> {
+                                if (refusing)
+                                {
+                                    // TODO (expected): should we do something else if we lose some ranges before we reach here? Safe to refuse indefinitely.
+                                    commandStore.execute((Empty)() -> description, safeStore0 -> {
+                                        commandStore.unsafeAcceptRequests(safeStore0, allValid);
+                                    }, node.agent());
+                                }
+                            });
 
-                commandStore.execute((Empty)() -> description, safeStore -> {
-                    //noinspection SillyAssignment,DataFlowIssue
-                    safeStore = safeStore;
-                    // TODO (required): to guarantee we cannot break quorum, we should FIRST obtain a visibility sync point we can apply, or even make it part of the sync()
-                    safeStore.upsertRedundantBefore(bounds(ready));
-                    if (refusing)
-                    {
-                        commandStore.unsafeAcceptNonDepsRequests(safeStore, allValid);
-                        notRefusing.trySuccess(null);
-                    }
-                    commandStore.unsafeSetMaxConflicts(commandStore.unsafeGetMaxConflicts().update(upsertMaxConflicts));
-                    commandStore.readyToCoordinate(allValid, epoch)
-                                .invoke(coordinate.settingCallback())
-                                .invokeIfSuccess(() -> {
-                                    if (refusing)
-                                    {
-                                        // TODO (expected): should we do something else if we lose some ranges before we reach here? Safe to refuse indefinitely.
-                                        commandStore.execute((Empty)() -> description, safeStore0 -> {
-                                            commandStore.unsafeAcceptRequests(safeStore0, allValid);
-                                        }, node.agent());
-                                    }
-                                });
-
-                    restart(safeStore, allValid, attempt, ready);
-                }, node.agent());
-            });
-
+                restart(safeStore, allValid, attempt, ready);
+            }, node.agent());
+        });
     }
 
     private RedundantBefore bounds(DurabilityResults ready)

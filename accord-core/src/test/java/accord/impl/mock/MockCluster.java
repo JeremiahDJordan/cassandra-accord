@@ -84,6 +84,7 @@ public class MockCluster implements Network, AutoCloseable, Iterable<Node>
     private final Config config;
     private final TimeService time;
     private final Function<TimeService, UniqueTimeService> uniqueTime;
+    private final Function<TimeService, Agent> agentFactory;
     private final Map<Id, Node> nodes = new ConcurrentHashMap<>();
     private final BiFunction<Id, Network, MessageSink> messageSinkFactory;
     private int nextNodeId = 1;
@@ -100,6 +101,7 @@ public class MockCluster implements Network, AutoCloseable, Iterable<Node>
         this.random = new DefaultRandom(config.seed);
         this.time = builder.time;
         this.uniqueTime = builder.uniqueTime;
+        this.agentFactory = builder.agentFactory;
         this.messageSinkFactory = builder.messageSinkFactory;
         this.fetchTopology = builder.fetchTopology;
         this.topologySorter = builder.topologySorter;
@@ -138,7 +140,7 @@ public class MockCluster implements Network, AutoCloseable, Iterable<Node>
         MockStore store = new MockStore();
         MessageSink messageSink = messageSinkFactory.apply(id, this);
         MockTopologyService configurationService = new MockTopologyService(fetchTopology, topology);
-        Agent agent = new TestAgent(time);
+        Agent agent = agentFactory.apply(time);
         Journal journal = new InMemoryJournal(id, random.fork());
         ThreadPoolScheduler scheduler = new ThreadPoolScheduler();
         Node node = new Node(id,
@@ -313,6 +315,7 @@ public class MockCluster implements Network, AutoCloseable, Iterable<Node>
         private Topology topology = null;
         private TimeService time = TimeService.ofNonMonotonic(System::currentTimeMillis, TimeUnit.MILLISECONDS);
         private Function<TimeService, UniqueTimeService> uniqueTime = UniqueTimeService.AtomicUniqueTime::new;
+        private Function<TimeService, Agent> agentFactory = TestAgent::new;
         private BiFunction<Id, Network, MessageSink> messageSinkFactory = SimpleMessageSink::new;
         private LongFunction<Topology> fetchTopology = ignore -> null;
         private TopologySorter.Supplier topologySorter = SizeOfIntersectionSorter.SUPPLIER;
@@ -350,6 +353,12 @@ public class MockCluster implements Network, AutoCloseable, Iterable<Node>
         public Builder uniqueTime(Function<TimeService, UniqueTimeService> uniqueTime)
         {
             this.uniqueTime = uniqueTime;
+            return this;
+        }
+
+        public Builder agent(Function<TimeService, Agent> agentFactory)
+        {
+            this.agentFactory = agentFactory;
             return this;
         }
 

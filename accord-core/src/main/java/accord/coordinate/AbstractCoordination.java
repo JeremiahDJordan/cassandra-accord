@@ -384,7 +384,9 @@ public abstract class AbstractCoordination<P extends Participants<?>, Result, Re
     {
         try
         {
-            setDone();
+            // the callback itself may have failed, after we finished
+            if (!isDone())
+                setDone();
             BiConsumer<?, Throwable> callback = tryTakeCallback();
             if (callback != null) safeFail(callback, failure, node);
             else node.agent().onException(failure);
