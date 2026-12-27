@@ -21,7 +21,6 @@ package accord.coordinate;
 import accord.api.RoutingKey;
 import accord.impl.mock.MockCluster;
 import accord.impl.mock.MockStore;
-import accord.impl.mock.MockTopologyService;
 import accord.local.*;
 import accord.messages.AbstractRequest;
 import accord.messages.BeginRecovery;
@@ -36,6 +35,7 @@ import accord.primitives.Status;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.topology.Topology;
+import accord.utils.SortedArrays.SortedArrayList;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -60,13 +60,12 @@ import static accord.Utils.writeTxn;
 import static accord.impl.InMemoryCommandStore.inMemory;
 import static accord.impl.IntKey.keys;
 import static accord.impl.IntKey.range;
-import static accord.primitives.Routable.Domain.Key;
-import static accord.primitives.Txn.Kind.Write;
 import static accord.primitives.TxnId.FastPath.PrivilegedCoordinatorWithDeps;
 import static accord.primitives.TxnId.FastPath.Unoptimised;
 import static accord.primitives.TxnId.MediumPath.NoMediumPath;
 import static accord.utils.async.AsyncChainUtils.getUninterruptibly;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -110,7 +109,7 @@ public class RecoverTest
         Range range = range(100, 200);
         try (MockCluster cluster = MockCluster.builder().nodes(6).topology(topology(1, shard(range, idList(1, 2, 3, 4, 5)))).build())
         {
-            reportReady(cluster, 1, 1, 2, 3, 4, 5);
+            awaitReady(cluster, 1, 1, 2, 3, 4, 5);
             Node node1 = cluster.get(1);
             Txn txn = writeTxn(keys);
             TxnId txnId = node1.nextTxnId(txn);
@@ -141,16 +140,14 @@ public class RecoverTest
             Predicate<Message> isPreAcceptOfLater = message -> message instanceof PreAccept && ((PreAccept) message).txnId.equals(later[0]);
             cluster.networkFilter.addFilter(isId(idList(6)), isId(idList(2)), notMessageType(GetMaxConflict.class).and(isPreAcceptOfLater.negate()));
             cluster.networkFilter.addFilter(isId(idList(6)), isId(idList(1, 3, 4, 5, 6)), notMessageType(GetMaxConflict.class));
-            Topology replaced = topology(2, shard(range, idList(1, 2, 3, 4, 6)));
-            for (Node node : cluster)
-                node.topology().reportTopology(replaced);
-            for (Node node : cluster.nodes(2, 3, 4))
-                getUninterruptibly(((MockTopologyService) node.topology().topologyService()).ackFor(2).coordinate, 10, TimeUnit.SECONDS);
-            reportReady(cluster, 2, 2, 3, 4);
+            changeOwners(cluster, topology(2, shard(range, idList(1, 2, 3, 4, 6))), 2, 3, 4);
 
             Node node2 = cluster.get(2);
             Node node6 = cluster.get(6);
-            later[0] = node6.nextTxnId(txn);
+            // node 6 takes this path like a version that doesn't check whether it is ready
+            TxnId newTxnId = node6.nextTxnId(txn);
+            assertTrue(newTxnId.is(Unoptimised));
+            later[0] = TxnId.fromValues(newTxnId.epoch(), newTxnId.hlc(), newTxnId.flags() | PrivilegedCoordinatorWithDeps.bits, newTxnId.node);
             assertEquals(2, later[0].epoch());
             assertTrue(later[0].is(PrivilegedCoordinatorWithDeps));
             node6.coordinate(later[0], txn).begin((success, failure) -> {});
@@ -166,8 +163,96 @@ public class RecoverTest
         }
     }
 
-    private static void reportReady(MockCluster cluster, long epoch, int... nodes)
+    @Test
+    void laterCoordinatorIsCoordinatorThatRegainedRange() throws Throwable
     {
+        laterCoordinatorRegainedRange(1, 2, 3, 4, 5);
+    }
+
+    @Test
+    void laterCoordinatorIsVoterThatRegainedRange() throws Throwable
+    {
+        laterCoordinatorRegainedRange(3, 2, 4, 5);
+    }
+
+    // the given node votes for a write, loses the range and gets it back, and coordinates a later write before it has synced
+    private static void laterCoordinatorRegainedRange(int regains, int... ready) throws Throwable
+    {
+        Keys keys = keys(150);
+        Range range = range(100, 200);
+        SortedArrayList<Node.Id> all = idList(1, 2, 3, 4, 5);
+        SortedArrayList<Node.Id> others = all.without(id(regains)::equals);
+        try (MockCluster cluster = MockCluster.builder().nodes(5).topology(topology(1, shard(range, all))).setFetchTopology(epoch -> topology((int) epoch, shard(range, epoch == 2 ? others : all))).build())
+        {
+            awaitReady(cluster, 1, 1, 2, 3, 4, 5);
+            Node node1 = cluster.get(1);
+            Txn txn = writeTxn(keys);
+            TxnId txnId = node1.nextTxnId(txn);
+            assertTrue(txnId.is(PrivilegedCoordinatorWithDeps));
+
+            // nodes 4 and 5 get a later transaction first, so they don't vote for the write
+            cluster.networkFilter.isolate(ids(1, 3));
+            Node node5 = cluster.get(5);
+            TxnId next;
+            do next = node5.nextTxnId(txn, Unoptimised, NoMediumPath);
+            while (next.compareTo(txnId) < 0);
+            TxnId other = next;
+            assertThrows(ExecutionException.class, () -> getUninterruptibly(node5.coordinate(other, txn), 10, TimeUnit.SECONDS));
+
+            cluster.networkFilter.clear();
+            Predicate<Message> isOfWrite = message -> message instanceof AbstractRequest && ((AbstractRequest<?, ?>) message).txnId.equals(txnId);
+            cluster.networkFilter.addFilter(isId(idList(1)), isId(ids(2, 5)), isOfWrite.and(notMessageType(PreAccept.class)));
+            cluster.networkFilter.addFilter(isId(ids(4, 5)), isId(idList(1)), message -> true);
+            assertEquals(MockStore.RESULT, getUninterruptibly(node1.coordinate(txnId, txn), 10, TimeUnit.SECONDS));
+
+            if (regains != 1)
+                cluster.networkFilter.isolate(id(1));
+            AtomicBoolean canRecover = new AtomicBoolean();
+            TxnId[] later = new TxnId[1];
+            // the node can't sync, and only node 2 gets the later write
+            Predicate<Message> isPreAcceptOfLater = message -> message instanceof PreAccept && ((PreAccept) message).txnId.equals(later[0]);
+            cluster.networkFilter.addFilter(anyId(), anyId(), message -> message instanceof BeginRecovery && !canRecover.get());
+            cluster.networkFilter.addFilter(anyId(), isId(idList(regains)), message -> message instanceof Request);
+            cluster.networkFilter.addFilter(isId(idList(regains)), isId(idList(2)), notMessageType(GetMaxConflict.class).and(isPreAcceptOfLater.negate()));
+            cluster.networkFilter.addFilter(isId(idList(regains)), id -> !id.equals(id(2)) && !id.equals(id(regains)), notMessageType(GetMaxConflict.class));
+            changeOwners(cluster, topology(2, shard(range, others)), ready);
+            changeOwners(cluster, topology(3, shard(range, all)), ready);
+
+            Node node2 = cluster.get(2);
+            Node node = cluster.get(regains);
+            assertFalse(isReady(node, 3));
+            later[0] = node.nextTxnId(txn);
+            assertEquals(3, later[0].epoch());
+            node.coordinate(later[0], txn).begin((success, failure) -> {});
+            spinUntilSuccess(() -> assertTrue(status(node2, later[0], keys, 3).compareTo(SaveStatus.PreAccepted) >= 0));
+
+            // node 2 recovers the first write, and not the later one before it
+            cluster.networkFilter.isolate(idList(1, 3));
+            cluster.networkFilter.addFilter(isId(idList(4, 5)), anyId(), message -> message instanceof Request);
+            cluster.networkFilter.addFilter(isId(idList(2)), anyId(), message -> message instanceof AbstractRequest && ((AbstractRequest<?, ?>) message).txnId.equals(later[0]));
+            canRecover.set(true);
+            for (Node replica : cluster.nodes(2, 4, 5))
+                spinUntilSuccess(() -> assertEquals(SaveStatus.Applied, status(replica, txnId, keys, 1)));
+        }
+    }
+
+    private static void changeOwners(MockCluster cluster, Topology topology, int... ready)
+    {
+        for (Node node : cluster)
+            node.topology().reportTopology(topology);
+        awaitReady(cluster, topology.epoch(), ready);
+    }
+
+    private static boolean isReady(Node node, long epoch)
+    {
+        return node.topology().active().epochReady(epoch).coordinate.isSuccess();
+    }
+
+    // a sync that fails is only repeated after 30 seconds
+    private static void awaitReady(MockCluster cluster, long epoch, int... nodes)
+    {
+        for (Node node : cluster.nodes(nodes))
+            spinUntilSuccess(() -> assertTrue(isReady(node, epoch)), 90);
         for (Node node : cluster)
         {
             for (int id : nodes)
