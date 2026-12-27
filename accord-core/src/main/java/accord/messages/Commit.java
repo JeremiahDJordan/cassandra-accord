@@ -91,7 +91,11 @@ public class Commit extends RouteRequest.WithUnsynced<CommitOrReadNack>
                         Ranges commitRanges = topologies.computeRangesForNode(to);
                         Ranges extraRanges = commitRanges.without(coordinateRanges);
                         if (!extraRanges.isEmpty())
-                            return txn.intersecting(scope.without(coordinateRanges), true);
+                        {
+                            Participants<?> extraScope = scope.without(coordinateRanges);
+                            if (!extraScope.isEmpty())
+                                return txn.intersecting(extraScope, true);
+                        }
                     }
                 case NoTxn:
                     return null;

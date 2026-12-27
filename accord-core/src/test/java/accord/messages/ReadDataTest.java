@@ -21,8 +21,10 @@ package accord.messages;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -101,7 +103,8 @@ class ReadDataTest
 
         AsyncResults.SettableResult<Data> readResult = new AsyncResults.SettableResult<>();
 
-        Read read = mockRead(keys, readResult);
+        Set<Object> readKeys = new HashSet<>();
+        Read read = mockRead(keys, readResult, readKeys);
         Query query = Mockito.mock(Query.class);
         Update update = Mockito.mock(Update.class);
         Mockito.when(update.intersecting(any())).thenReturn(update);
@@ -110,21 +113,22 @@ class ReadDataTest
         Txn txn = new Txn.InMemory(keys, read, query, update);
         PartialTxn partialTxn = txn.intersecting(RANGES, true);
 
-        fn.accept(new State(node, sink, txnId, partialTxn, readResult));
+        fn.accept(new State(node, sink, txnId, partialTxn, readResult, readKeys));
     }
 
-    private Read mockRead(Keys keys, AsyncResults.SettableResult<Data> readResult)
+    private Read mockRead(Keys keys, AsyncResults.SettableResult<Data> readResult, Set<Object> readKeys)
     {
         Read read = Mockito.mock(Read.class);
-        Mockito.when(read.intersecting(any())).thenAnswer(i -> mockRead(keys.overlapping((Unseekables) i.getArgument(0)), readResult));
+        Mockito.when(read.intersecting(any())).thenAnswer(i -> mockRead(keys.overlapping((Unseekables) i.getArgument(0)), readResult, readKeys));
         Mockito.when(read.merge(any())).thenReturn(read);
         Mockito.when(read.keys()).thenReturn((Seekables)keys);
         Mockito.when(read.read(any(), any(), any())).thenAnswer(new Answer<AsyncChain<Data>>()
         {
             private final boolean called = false;
             @Override
-            public AsyncChain<Data> answer(InvocationOnMock ignore) throws Throwable
+            public AsyncChain<Data> answer(InvocationOnMock call) throws Throwable
             {
+                readKeys.add(call.getArgument(1));
                 if (called) throw illegalState("Multiple calls");
                 return readResult.chain();
             }
@@ -219,6 +223,55 @@ class ReadDataTest
         });
     }
 
+    @Test
+    public void readsOwnTxnIfMessageHasNoneOfIt()
+    {
+        test(state -> {
+            state.readyToExecute();
+            assertReadsAllKeys(state, state.partialTxn.intersecting(Ranges.EMPTY, true));
+        });
+    }
+
+    @Test
+    public void readsOwnTxnIfMessageHasOneOfItsKeys()
+    {
+        test(state -> {
+            state.readyToExecute();
+            assertReadsAllKeys(state, state.partialTxn.intersecting(Ranges.single(IntKey.range(42, 43)), true));
+        });
+    }
+
+    @Test
+    public void appliedWriteIsRedundantIfMessageHasNoneOfIt()
+    {
+        test(state -> {
+            state.readyToExecute();
+            state.apply();
+            ReplyContext replyContext = stableThenRead(state, state.partialTxn.intersecting(Ranges.EMPTY, true));
+            Mockito.verify(replyContext).reply(Mockito.eq(state.node.id()), Mockito.eq(state.sink), Mockito.eq(ReadData.CommitOrReadNack.Redundant), Mockito.isNull());
+        });
+    }
+
+    private static ReplyContext stableThenRead(State state, PartialTxn sent)
+    {
+        ReplyContext replyContext = Mockito.mock(ReplyContext.class);
+        StableThenRead read = StableThenRead.SerializerSupport.create(state.txnId, state.partialRoute, Commit.Kind.StableFastPath, state.txnId.epoch(), state.executeAt, sent, state.deps, state.route);
+        read.process(state.node, state.node.id(), replyContext);
+        return replyContext;
+    }
+
+    private static void assertReadsAllKeys(State state, PartialTxn sent)
+    {
+        ReplyContext replyContext = stableThenRead(state, sent);
+        Data data = Mockito.mock(Data.class);
+        Mockito.when(data.merge(any())).thenReturn(data);
+        Mockito.when(data.validateReply(any(), any(), Mockito.anyLong())).thenReturn(true);
+        state.readResult.setSuccess(data);
+
+        Assertions.assertThat(state.readKeys).containsExactlyInAnyOrderElementsOf(state.keys);
+        Mockito.verify(replyContext).reply(Mockito.eq(state.node.id()), Mockito.eq(state.sink), any(ReadData.ReadOk.class), Mockito.isNull());
+    }
+
     private static List<CommandStore> stores(State state)
     {
         List<CommandStore> stores = new ArrayList<>(2);
@@ -259,8 +312,9 @@ class ReadDataTest
         private final Timestamp executeAt;
         private final PartialDeps deps;
         private final AsyncResults.SettableResult<Data> readResult;
+        private final Set<Object> readKeys;
 
-        State(Node node, ReplySink sink, TxnId txnId, PartialTxn partialTxn, AsyncResults.SettableResult<Data> readResult)
+        State(Node node, ReplySink sink, TxnId txnId, PartialTxn partialTxn, AsyncResults.SettableResult<Data> readResult, Set<Object> readKeys)
         {
             this.node = node;
             this.sink = sink;
@@ -273,6 +327,7 @@ class ReadDataTest
             this.executeAt = txnId;
             this.deps = PartialDeps.builder(partialRoute, true).build();
             this.readResult = readResult;
+            this.readKeys = readKeys;
         }
 
         void readyToExecute(CommandStore store)
