@@ -18,24 +18,35 @@
 
 package accord.coordinate;
 
+import accord.api.Result;
 import accord.api.RoutingKey;
 import accord.impl.mock.MockCluster;
 import accord.impl.mock.MockStore;
 import accord.local.*;
 import accord.messages.AbstractRequest;
+import accord.messages.Accept;
 import accord.messages.BeginRecovery;
 import accord.messages.GetMaxConflict;
 import accord.messages.Message;
 import accord.messages.PreAccept;
 import accord.messages.Request;
+import accord.primitives.Ballot;
+import accord.primitives.Deps;
+import accord.primitives.FullRoute;
 import accord.primitives.Keys;
 import accord.primitives.Range;
 import accord.primitives.SaveStatus;
 import accord.primitives.Status;
+import accord.primitives.Timestamp;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
+import accord.topology.Shard;
+import accord.topology.Topologies;
 import accord.topology.Topology;
 import accord.utils.SortedArrays.SortedArrayList;
+import accord.utils.TinyEnumSet;
+import accord.utils.async.AsyncResult;
+import accord.utils.async.AsyncResults;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -52,6 +63,7 @@ import static accord.NetworkFilter.isId;
 import static accord.NetworkFilter.notMessageType;
 import static accord.Utils.id;
 import static accord.Utils.idList;
+import static accord.Utils.idSet;
 import static accord.Utils.ids;
 import static accord.Utils.shard;
 import static accord.Utils.spinUntilSuccess;
@@ -60,9 +72,11 @@ import static accord.Utils.writeTxn;
 import static accord.impl.InMemoryCommandStore.inMemory;
 import static accord.impl.IntKey.keys;
 import static accord.impl.IntKey.range;
+import static accord.primitives.Routable.Domain.Key;
 import static accord.primitives.TxnId.FastPath.PrivilegedCoordinatorWithDeps;
 import static accord.primitives.TxnId.FastPath.Unoptimised;
 import static accord.primitives.TxnId.MediumPath.NoMediumPath;
+import static accord.topology.SelectShards.ALL;
 import static accord.utils.async.AsyncChainUtils.getUninterruptibly;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -285,6 +299,34 @@ public class RecoverTest
         catch (InterruptedException e)
         {
             throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    void finishesTransactionProposedInEpochOfRemoval() throws Throwable
+    {
+        Shard live = shard(range(0, 100), idList(1)), dropped = shard(range(100, 200), idList(1));
+        Shard dropping = Shard.create(dropped.range, dropped.nodes, idSet(1), new TinyEnumSet<>(Shard.Flag.PENDING_REMOVAL));
+        try (MockCluster cluster = MockCluster.builder().nodes(1).topology(topology(1, live, dropped)).build())
+        {
+            Node node = cluster.get(1);
+            Keys keys = keys(50, 150);
+            Txn txn = writeTxn(keys);
+            TxnId txnId = node.nextTxnIdWithDefaultFlags(keys, Txn.Kind.Write, Key);
+            FullRoute<?> route = node.computeRoute(txnId, keys);
+            Topologies topologies = node.topology().active().preciseEpochs(route, 1, 1, ALL);
+            node.topology().reportTopology(topology(2, live, dropping));
+            Timestamp executeAt = node.uniqueTimestamp(Timestamp::fromValues);
+            Assertions.assertEquals(2, executeAt.epoch());
+
+            CoordinationAdapter<Result> adapter = node.coordinationAdapter(txnId, CoordinationAdapter.Factory.Kind.Recovery);
+            AsyncResult.Settable<Deps> deps = AsyncResults.settable();
+            adapter.proposeOnly(node, node.someExclusiveExecutor(), route, route, route, Accept.Kind.SLOW, Ballot.ZERO, txnId, txn, executeAt, Deps.NONE, deps.settingCallback());
+            getUninterruptibly(deps);
+
+            AsyncResult.Settable<Result> result = AsyncResults.settable();
+            adapter.stabilise(node, node.someExclusiveExecutor(), topologies, route, Ballot.ZERO, txnId, txn, executeAt, Deps.NONE, result.settingCallback());
+            Assertions.assertEquals(MockStore.RESULT, getUninterruptibly(result));
         }
     }
 
