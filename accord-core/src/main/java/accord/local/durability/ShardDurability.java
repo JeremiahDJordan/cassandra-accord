@@ -209,7 +209,7 @@ public class ShardDurability
 
         synchronized void updateActive()
         {
-            if (active != null)
+            if (active != null || stopped)
                 return;
 
             if (hasWaiting() && (activeIndex >= 0 || nextIndex == nextToIndex))
@@ -237,15 +237,7 @@ public class ShardDurability
                     }
                     else
                     {
-                        stopped = true;
-                        logger.info("Stopping shard durability scheduler {} for {}", id, shard);
-                        node.scheduler().once(() -> {
-                            synchronized (ShardDurability.this)
-                            {
-                                if (adhoc) adhocShardSchedulers.remove(shard.range, this);
-                                else shardSchedulers.remove(shard.range, this);
-                            }
-                        }, 0, MICROSECONDS);
+                        unregister();
                     }
                     return;
                 }
@@ -253,6 +245,19 @@ public class ShardDurability
             }
             if (active != null)
                 start();
+        }
+
+        private void unregister()
+        {
+            stopped = true;
+            logger.info("Stopping shard durability scheduler {} for {}", id, shard);
+            node.scheduler().once(() -> {
+                synchronized (ShardDurability.this)
+                {
+                    if (adhoc) adhocShardSchedulers.remove(shard.range, this);
+                    else shardSchedulers.remove(shard.range, this);
+                }
+            }, 0, MICROSECONDS);
         }
 
         void success(SyncPoint success, Ranges ranges)
@@ -427,6 +432,15 @@ public class ShardDurability
 
             Invariants.require(scheduled == null);
             Invariants.require(active != null);
+            // no sync point can be agreed any more once all epochs of the range are retired
+            if (stopping && !node.topology().active().intersects(shard.range))
+            {
+                active = null;
+                activeRequest = null;
+                unregister();
+                return;
+            }
+
             // nobody waits any more for a request that has timed out, or for what was achieved in another way
             if (activeRequest != null)
             {
