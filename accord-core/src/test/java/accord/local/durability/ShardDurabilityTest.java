@@ -53,10 +53,12 @@ import accord.local.durability.DurabilityService.SyncRemote;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.TxnId;
+import accord.topology.Shard;
 import accord.topology.Topology;
 import accord.utils.DefaultRandom;
 import accord.utils.QueueScheduler;
 import accord.utils.RandomSource;
+import accord.utils.TinyEnumSet;
 import accord.utils.async.AsyncChain;
 import accord.utils.async.AsyncChainUtils;
 import accord.utils.async.AsyncChains;
@@ -65,6 +67,7 @@ import accord.utils.async.AsyncResult;
 import static accord.Utils.idList;
 import static accord.Utils.idSet;
 import static accord.Utils.shard;
+import static accord.Utils.spinUntilSuccess;
 import static accord.Utils.topology;
 import static accord.impl.IntKey.range;
 import static accord.local.durability.DurabilityService.SyncLocal.NoLocal;
@@ -72,6 +75,7 @@ import static accord.local.durability.DurabilityService.SyncReadable.UnknownRead
 import static accord.local.durability.DurabilityService.SyncRemote.Quorum;
 import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
 import static accord.utils.async.AsyncChainUtils.getUninterruptibly;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 public class ShardDurabilityTest
 {
@@ -332,6 +336,43 @@ public class ShardDurabilityTest
             cluster.nodes(1, 2, 3).forEach(n -> n.topology().reportTopology(topology2));
             for (AsyncResult<?> request : requests)
                 getUninterruptibly(request, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void durabilityAdvancesAfterRangeRemoval()
+    {
+        Shard dropped = shard(range(0, 100), idList(1)), live = shard(range(100, 200), idList(1));
+        Shard dropping = Shard.create(dropped.range, dropped.nodes, idSet(1), new TinyEnumSet<>(Shard.Flag.PENDING_REMOVAL));
+        try (MockCluster cluster = MockCluster.builder().nodes(1).topology(topology(1, dropped, live)).build())
+        {
+            Node node = cluster.get(1);
+            node.topology().reportTopology(topology(2, dropping, live));
+            node.topology().reportTopology(topology(3, live));
+
+            // The last range to retire in epoch 2 is the one being removed.
+            node.topology().onEpochRetired(Ranges.of(live.range), 2);
+            node.topology().onEpochRetired(Ranges.of(dropped.range), 2);
+            assertEquals(3, node.topology().minEpoch());
+
+            node.durability().shards().setShardCycleTime(200, TimeUnit.MILLISECONDS);
+            spinUntilSuccess(() -> assertEquals(3, node.durableBefore().minEntry(Ranges.of(live.range)).universal.epoch()));
+        }
+    }
+
+    @Test
+    void retiresRestOfRangeAfterPartOfIt()
+    {
+        Shard live = shard(range(0, 100), idList(1)), dropped = shard(range(100, 200), idList(1));
+        Shard dropping = Shard.create(dropped.range, dropped.nodes, idSet(1), new TinyEnumSet<>(Shard.Flag.PENDING_REMOVAL));
+        try (MockCluster cluster = MockCluster.builder().nodes(1).topology(topology(1, live, dropped)).build())
+        {
+            Node node = cluster.get(1);
+            node.topology().reportTopology(topology(2, live, dropping));
+            node.topology().onEpochRetired(Ranges.of(range(100, 150)), 2);
+
+            node.durability().shards().setShardCycleTime(200, TimeUnit.MILLISECONDS);
+            spinUntilSuccess(() -> assertEquals(Ranges.of(dropped.range), node.topology().active().getKnown(2).retired()));
         }
     }
 }

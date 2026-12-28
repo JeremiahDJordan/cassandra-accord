@@ -21,6 +21,7 @@ package accord.topology;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -56,7 +57,10 @@ import accord.local.Node;
 import accord.local.ShardDistributor;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
+import accord.primitives.Routable;
 import accord.primitives.RoutingKeys;
+import accord.primitives.Txn;
+import accord.primitives.TxnId;
 import accord.primitives.Unseekables;
 import accord.utils.AccordGens;
 import accord.utils.Gen;
@@ -65,6 +69,7 @@ import accord.utils.RandomSource;
 
 import accord.utils.SortedArrays.SortedArrayList;
 import accord.utils.ThreadPoolScheduler;
+import accord.utils.TinyEnumSet;
 import accord.utils.async.AsyncResult;
 import accord.utils.async.AsyncResults;
 import org.agrona.collections.Long2ObjectHashMap;
@@ -163,6 +168,50 @@ public class TopologyManagerTest
         tm.onEpochRetired(low, 1);
         Assertions.assertEquals(low, tm.active().ownedBefore(id(4), ranges));
         Assertions.assertEquals(Ranges.EMPTY, tm.active().ownedBefore(id(5), ranges));
+    }
+
+    @Test
+    void retiresLastEpochOfRemovedRange()
+    {
+        Shard live = shard(range(0, 100), idList(1, 2, 3)), dropped = shard(range(100, 200), idList(1, 2, 3));
+        Shard dropping = Shard.create(dropped.range, dropped.nodes, idSet(1, 2, 3), new TinyEnumSet<>(Shard.Flag.PENDING_REMOVAL));
+        TopologyManager tm = createTopologyManager();
+        tm.reportTopology(topology(1, live, dropped));
+        tm.reportTopology(topology(2, live, dropping));
+        tm.reportTopology(topology(3, live));
+
+        // the replicas have applied a sync point of epoch 2 for the dropped range
+        tm.onEpochRetired(Ranges.of(dropped.range), syncPoint(2));
+        Assertions.assertEquals(Ranges.of(dropped.range), tm.active().getKnown(1).retired());
+        Assertions.assertEquals(Ranges.of(dropped.range), tm.active().getKnown(2).retired());
+
+        // one for a live range only retires the epochs before
+        tm.onEpochRetired(Ranges.of(live.range), syncPoint(2));
+        Assertions.assertEquals(Ranges.of(dropped.range), tm.active().getKnown(2).retired());
+        tm.onEpochRetired(Ranges.of(live.range), syncPoint(3));
+        Assertions.assertEquals(3, tm.active().minEpoch());
+
+        // after a restart, all ranges of the first epoch count as added
+        tm = createTopologyManager();
+        tm.reportTopology(topology(2, live, dropping));
+        tm.reportTopology(topology(3, live));
+        Map<Long, Ranges> reported = new HashMap<>();
+        tm.addListener(new TopologyListener()
+        {
+            @Override
+            public void onEpochRetired(Ranges ranges, long epoch, @Nullable Topology topology)
+            {
+                reported.put(epoch, ranges);
+            }
+        });
+        tm.onEpochRetired(Ranges.of(dropped.range), syncPoint(2));
+        Assertions.assertEquals(Ranges.of(dropped.range), tm.active().getKnown(2).retired());
+        Assertions.assertEquals(Collections.singletonMap(2L, Ranges.of(dropped.range)), reported);
+    }
+
+    private static TxnId syncPoint(long epoch)
+    {
+        return new TxnId(epoch, 1, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, ID);
     }
 
     /**
