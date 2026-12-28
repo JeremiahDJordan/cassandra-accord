@@ -143,8 +143,9 @@ public interface CoordinationAdapter<R>
                 try
                 {
                     ActiveEpochs epochs = node.topology().active();
+                    // new transactions on shards that are pending removal have been refused already, others have to be finished
                     Topologies accept = epochs.reselect(preacceptOrRecovery, QuorumEpochIntersections.preacceptOrRecover,
-                                                        route, txnId, executeAt, txnId.selectsShards(), QuorumEpochIntersections.accept);
+                                                        route, txnId, executeAt, ALL, QuorumEpochIntersections.accept);
                     propose = new ProposeTxn(node, executor, accept, route, kind, ballot, txnId, txn, executeAt, deps, callback);
                 }
                 catch (Throwable t)
@@ -163,7 +164,7 @@ public interface CoordinationAdapter<R>
                 {
                     ActiveEpochs epochs = node.topology().active();
                     Topologies accept = epochs.reselect(null, QuorumEpochIntersections.preacceptOrRecover,
-                                                        sendTo, txnId, executeAt, txnId.selectsShards(), QuorumEpochIntersections.accept);
+                                                        sendTo, txnId, executeAt, ALL, QuorumEpochIntersections.accept);
                     propose = new ProposeOnly(node, executor, accept, sendTo, route, kind, ballot, txnId, txn, executeAt, deps, callback);
                 }
                 catch (Throwable t)
@@ -191,7 +192,7 @@ public interface CoordinationAdapter<R>
                 try
                 {
                     Topologies all = epochs.reselect(accept, QuorumEpochIntersections.accept,
-                                                     route, txnId, executeAt, txnId.selectsShards(), QuorumEpochIntersections.commit);
+                                                     route, txnId, executeAt, ALL, QuorumEpochIntersections.commit);
                     Topologies coordinates = all.size() == 1 ? all : accept.forEpoch(txnId.epoch());
 
                     if (ProtocolModifiers.Faults.txnInstability)
@@ -227,7 +228,7 @@ public interface CoordinationAdapter<R>
                 try
                 {
                     Topologies all = epochs.reselect(null, QuorumEpochIntersections.accept,
-                                                     sendTo, txnId, executeAt, txnId.selectsShards(), QuorumEpochIntersections.commit);
+                                                     sendTo, txnId, executeAt, ALL, QuorumEpochIntersections.commit);
                     Topologies coordinates = all.size() == 1 ? all : all.forEpoch(txnId.epoch());
 
                     stabilise = new StabiliseOnly(node, executor, coordinates, all, require, route, ballot, txnId, txn, executeAt, deps, callback);
@@ -309,7 +310,7 @@ public interface CoordinationAdapter<R>
                 ActiveEpochs epochs = node.topology().active();
                 if (route != sendTo) preacceptOrCommit = null;
                 return epochs.reselect(preacceptOrCommit, QuorumEpochIntersections.preacceptOrCommit,
-                                       sendTo, txnId, executeAt, txnId.selectsShards(), QuorumEpochIntersections.stable);
+                                       sendTo, txnId, executeAt, ALL, QuorumEpochIntersections.stable);
             }
         }
 
