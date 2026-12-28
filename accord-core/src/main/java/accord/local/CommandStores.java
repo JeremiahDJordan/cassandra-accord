@@ -1310,7 +1310,8 @@ public abstract class CommandStores implements AsyncExecutorFactory
     {
         Snapshot current = this.current;
         Invariants.require(update.global.epoch() == current.local.epoch());
-        ShardHolder[] shards = new ShardHolder[current.commandStores.size()];
+        ShardHolder[] shards = new ShardHolder[update.commandStores.size()];
+        int i = 0;
         int maxId = -1;
         for (Map.Entry<Integer, RangesForEpoch> e : update.commandStores.entrySet())
         {
@@ -1319,9 +1320,10 @@ public abstract class CommandStores implements AsyncExecutorFactory
             Invariants.require(rfe != null);
             ShardHolder shard = new ShardHolder(current.byId(storeId), rfe, update.previouslyOwned.regains(rfe.all(), rfe.epochAtIndex(0)));
             shard.store.loadRangesForEpoch(rfe); // load will initialise RedundantBefore if we've erased the journal state
-            shards[storeId] = shard;
+            shards[i++] = shard;
             maxId = Math.max(maxId, storeId);
         }
+        Arrays.sort(shards, Comparator.comparingInt(shard -> shard.store.id));
 
         nextId = maxId + 1;
         loadSnapshot(new Snapshot(shards, current.local, current.global, update.previouslyOwned));
