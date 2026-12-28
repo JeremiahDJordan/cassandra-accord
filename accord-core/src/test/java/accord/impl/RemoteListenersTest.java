@@ -268,7 +268,7 @@ public class RemoteListenersTest
 
                 int[] uniqueStoreIds = tmpUniqueStoreIds.stream().mapToInt(i -> i).toArray();
                 Arrays.sort(uniqueStoreIds);
-                Assertions.assertEquals(tmpUniqueStoreIds.size(), registration.done());
+                Assertions.assertEquals(tmpUniqueStoreIds.size(), registration.done().length);
                 tmpUniqueStoreIds.clear();
             }
         }

@@ -47,8 +47,8 @@ public interface RemoteListeners
         // thread safe
         void add(SafeCommandStore safeStore, SafeCommand safeCommand);
 
-        // thread unsafe
-        int done();
+        // thread unsafe; returns the command stores we are waiting on
+        int[] done();
     }
 
     /**
@@ -56,16 +56,19 @@ public interface RemoteListeners
      */
     Registration register(TxnId txnId, SaveStatus awaitSaveStatus, HasDecisionOrOutcome awaitDurability, Node.Id listener, int callbackId);
     void notify(SafeCommandStore safeStore, SafeCommand safeCommand, Command prev);
+    // stop waiting on a command store that no longer exists; nothing is sent if there is no other left to wait on
+    void remove(TxnId txnId, int storeId);
 
     class NoOpRemoteListeners implements RemoteListeners
     {
         static class NoOpRegistration implements Registration
         {
             @Override public void add(SafeCommandStore safeStore, SafeCommand safeCommand) {}
-            @Override public int done() { return 0; }
+            @Override public int[] done() { return new int[0]; }
         }
 
         @Override public Registration register(TxnId txnId, SaveStatus awaitSaveStatus, HasDecisionOrOutcome awaitDurability, Node.Id listener, int callbackId) { return new NoOpRegistration();}
         @Override public void notify(SafeCommandStore safeStore, SafeCommand safeCommand, Command prev) {}
+        @Override public void remove(TxnId txnId, int storeId) {}
     }
 }
