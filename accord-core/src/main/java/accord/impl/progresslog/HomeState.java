@@ -22,21 +22,30 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import accord.api.Tracing;
+import accord.coordinate.AsynchronousAwait;
+import accord.coordinate.Exhausted;
 import accord.coordinate.MaybeRecover;
 import accord.coordinate.Outcome;
 import accord.local.Command;
 import accord.local.CommandStores.IncludingSpecificStoreSelector;
 import accord.local.CommandStores.LatentStoreSelector;
+import accord.local.ExecutionContext;
+import accord.local.Node;
 import accord.local.SafeCommand;
 import accord.local.SafeCommandStore;
 import accord.primitives.ProgressToken;
 import accord.primitives.Route;
 import accord.primitives.SaveStatus;
+import accord.primitives.Status;
 import accord.primitives.Status.Durability;
 import accord.primitives.Status.Durability.HasOutcome;
 import accord.primitives.TxnId;
+import accord.topology.Shard;
+import accord.topology.Topologies;
+import accord.topology.TopologyException;
 import accord.utils.Invariants;
 
+import static accord.api.ProgressLog.BlockedUntil.CanApply;
 import static accord.coordinate.Coordination.CoordinationKind.HomeProgress;
 import static accord.impl.progresslog.CallbackInvoker.invokeHomeCallback;
 import static accord.impl.progresslog.HomePhase.Cleared;
@@ -48,7 +57,10 @@ import static accord.impl.progresslog.Progress.NoneExpected;
 import static accord.impl.progresslog.Progress.Querying;
 import static accord.impl.progresslog.Progress.Queued;
 import static accord.impl.progresslog.TxnStateKind.Home;
+import static accord.messages.Await.Until.CanCoordinateExecution;
 import static accord.primitives.Status.Durability.HasDecision.None;
+import static accord.topology.SelectShards.ALL;
+import static java.util.concurrent.TimeUnit.MICROSECONDS;
 
 /**
  * TODO (documentation): describe state machine
@@ -58,6 +70,9 @@ import static accord.primitives.Status.Durability.HasDecision.None;
  */
 abstract class HomeState extends BaseTxnState
 {
+    // must be even, as WaitingState (and any version that does not know this callback) ignores even callback ids
+    static final int AWAITING_EXECUTION_CALLBACKID = 0;
+
     private static final int PROGRESS_SHIFT = 0;
     private static final long PROGRESS_MASK = 0x3;
     private static final int STATUS_SHIFT = PROGRESS_SHIFT + 2;
@@ -68,10 +83,13 @@ abstract class HomeState extends BaseTxnState
                                            | (STATUS_MASK << STATUS_SHIFT));
     static final int HOME_STATE_END_SHIFT = RUN_COUNTER_SHIFT + 3;
     static final long SNAPSHOT_HOME_MASK = ~SET_MASK;
+    private static final int RUNS_EARLY_SHIFT = (int) (BaseTxnState.BASE_STATE_START_SHIFT - 1);
+    private static final long RUNS_EARLY_BIT = 1L << RUNS_EARLY_SHIFT;
 
     static
     {
         Invariants.require(HOME_STATE_END_SHIFT <= BaseTxnState.BASE_STATE_START_SHIFT);
+        Invariants.require(WaitingState.WAITING_STATE_END_SHIFT <= RUNS_EARLY_SHIFT);
     }
 
     HomeState(TxnId txnId)
@@ -237,6 +255,8 @@ abstract class HomeState extends BaseTxnState
         Command command = safeCommand.current();
         Tracing tracing = owner.node.agent().trace(safeCommand.txnId(), command.participants().max(), HomeProgress);
         HomePhase status = state.homePhase();
+        boolean ranEarly = (state.encodedState & RUNS_EARLY_BIT) != 0;
+        state.encodedState &= ~RUNS_EARLY_BIT;
         if (status.isAtMostReadyToExecute() && state.homeProgress() == Querying)
         {
             if (fail != null)
@@ -253,6 +273,9 @@ abstract class HomeState extends BaseTxnState
                 if (prevProgressToken != null && prevProgressToken.compareTo(command) > 0)
                     owner.saveProgressToken(command.txnId(), prevProgressToken);
                 state.set(safeStore, owner, status, Queued);
+                // if we ran early all shards were ready, but could not serve the read, so asking again would not help
+                if (fail instanceof Exhausted && !ranEarly)
+                    state.awaitReadyToExecute(owner, safeCommand);
             }
             else
             {
@@ -296,6 +319,72 @@ abstract class HomeState extends BaseTxnState
             else
                 tracing.trace(safeStore.commandStore(), "Callback: received, but not querying");
         }
+    }
+
+    /**
+     * Ask the replicas whether each shard is ready to execute, and those that are not to report once they are. We only run
+     * early when all shards are ready; our timer runs in any case, in case the reports are lost.
+     */
+    void awaitReadyToExecute(DefaultProgressLog owner, SafeCommand safeCommand)
+    {
+        Command command = safeCommand.current();
+        boolean retriesWithoutBackoff = owner.isCatchingUp() && owner.isBeforeCatchUp(txnId);
+        if (!canRunEarly(owner, command) || retriesWithoutBackoff || txnId.awaitsOnlyDeps() || !command.hasBeen(Status.Stable) || !Route.isFullRoute(command.route()))
+            return;
+
+        Node node = owner.node();
+        Route<?> route = command.route();
+        Topologies topologies;
+        try
+        {
+            topologies = node.topology().active().forEpoch(route, command.executeAt().epoch(), ALL);
+        }
+        catch (TopologyException e)
+        {
+            return;
+        }
+
+        AsynchronousAwait.awaitAny(node, node.someExclusiveExecutor(), topologies, txnId, route, CanCoordinateExecution, false, AWAITING_EXECUTION_CALLBACKID, (success, fail) -> {
+            if (fail != null || success.notReady != null)
+                return;
+
+            owner.commandStore.execute(ExecutionContext.unsequenced(txnId, "Ready To Execute"), safeStore -> {
+                HomeState state = owner.get(txnId);
+                SafeCommand ready = safeStore.ifInitialised(txnId);
+                if (state != null && ready != null && state.canRunEarly(owner, ready.current()))
+                    state.runEarly(owner, safeStore, ready.current());
+            }, node.agent());
+        });
+    }
+
+    /**
+     * The last replica to have recovered the transaction runs at once, and the others one after another unless it is
+     * done by then, so that they do not compete
+     */
+    private void runEarly(DefaultProgressLog owner, SafeCommandStore safeStore, Command command)
+    {
+        Node node = owner.node();
+        Node.Id last = command.promised().node;
+        int position = 0;
+        if (!node.id().equals(last))
+        {
+            Shard shard = node.topology().active().forEpochIfKnown(command.homeKey(), txnId.epoch());
+            if (shard == null || !shard.nodes.contains(node.id()))
+                return;
+
+            int lastIndex = shard.nodes.indexOf(last);
+            position = shard.nodes.indexOf(node.id());
+            if (lastIndex < 0 || position < lastIndex)
+                ++position;
+        }
+
+        encodedState |= RUNS_EARLY_BIT;
+        runWithin(owner, Home, Math.max(1, position * node.agent().slowAwaitDelay(node, safeStore, txnId, 1, CanApply, MICROSECONDS)));
+    }
+
+    private boolean canRunEarly(DefaultProgressLog owner, Command command)
+    {
+        return homePhase().isAtMostReadyToExecute() && homeProgress() == Queued && !owner.hasPending(Home, txnId) && !command.hasBeen(Status.PreApplied);
     }
 
     void clearHome(DefaultProgressLog instance)

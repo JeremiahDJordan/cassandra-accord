@@ -76,6 +76,7 @@ abstract class BaseTxnState extends LogGroupTimers.Timer implements Comparable<B
      * 24+5 bits for remote key progress tracking [note: if we need to in future we can safely and easily reclaim bits here]
      * 3 bits for retry counter
      * <p>
+     * bit 50 for whether the next run for HomeState has been brought forward, because all shards are ready to execute
      * bits [51..60) for pending timer delay
      * bit 60 indicates if this transaction can be inferred invalid if a later quorum finds it not committed on any shard
      * bit 61 for which kind of timer is scheduled
@@ -199,6 +200,7 @@ abstract class BaseTxnState extends LogGroupTimers.Timer implements Comparable<B
     }
 
     abstract void updateScheduling(SafeCommandStore safeStore, DefaultProgressLog instance, TxnStateKind updated, @Nullable BlockedUntil awaiting, Progress newProgress);
+    abstract void runWithin(DefaultProgressLog owner, TxnStateKind kind, long delay);
 
     abstract boolean maybeRemove(DefaultProgressLog instance);
 }

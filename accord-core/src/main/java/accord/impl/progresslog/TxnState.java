@@ -100,6 +100,22 @@ public class TxnState extends WaitingState implements ExecutionContext
                 break;
         }
 
+        updateScheduling(owner, updated, newDelay);
+    }
+
+    /**
+     * Bring the timer of {@code kind} forward, if it is later than {@code delay}
+     */
+    @Override
+    final void runWithin(DefaultProgressLog owner, TxnStateKind kind, long delay)
+    {
+        long deadline = scheduledTimer() == kind ? deadline() : pendingTimer() == kind ? pendingTimerDeadline() : Long.MAX_VALUE;
+        if (owner.node().recentElapsed(MICROSECONDS) + delay < deadline)
+            updateScheduling(owner, kind, delay);
+    }
+
+    private void updateScheduling(DefaultProgressLog owner, TxnStateKind updated, long newDelay)
+    {
         TxnStateKind scheduled = scheduledTimer();
         Invariants.require(scheduled != null || pendingTimer() == null);
 
