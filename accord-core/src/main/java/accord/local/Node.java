@@ -231,7 +231,7 @@ public class Node implements NodeCommandStoreService, UncaughtExceptionListener.
         this.agent = agent;
         this.random = random;
         this.persistDurableBefore = new PersistentField<>("DurableBefore", () -> durableBefore,
-                                                          DurableBefore::merge, DurableBefore::mergeIfDifferent,
+                                                          DurableBefore::merge, DurableBefore::merge,
                                                           safeDurableBeforePersister(durableBeforePersister),
                                                           this::setPersistedDurableBefore,
                                                           run -> someExecutor().execute(run));
