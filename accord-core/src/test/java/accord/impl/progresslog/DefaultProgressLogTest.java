@@ -17,11 +17,14 @@
  */
 package accord.impl.progresslog;
 
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Assertions;
@@ -40,14 +43,18 @@ import accord.local.SafeCommandStore;
 import accord.local.TimeService;
 import accord.messages.Apply;
 import accord.messages.Await;
+import accord.messages.Await.AsyncAwaitComplete;
+import accord.messages.BeginRecovery;
 import accord.messages.Callback;
 import accord.messages.CheckStatus;
 import accord.messages.Commit;
 import accord.messages.Message;
 import accord.messages.PreAccept;
 import accord.messages.Request;
+import accord.primitives.Ballot;
 import accord.primitives.Keys;
 import accord.primitives.Range;
+import accord.primitives.Ranges;
 import accord.primitives.Routable;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
@@ -120,6 +127,59 @@ public class DefaultProgressLogTest
         }
     }
 
+    /**
+     * Recovers one transaction every second for a few attempts, and then only after minutes; leaves the others alone
+     */
+    private static class SlowRecoveryAgent extends TestAgent
+    {
+        private final AtomicReference<TxnId> txnId;
+        private final int attempts;
+        private final CountDownLatch waiting;
+
+        private SlowRecoveryAgent(TimeService time, AtomicReference<TxnId> txnId, int attempts, CountDownLatch waiting)
+        {
+            super(time);
+            this.txnId = txnId;
+            this.attempts = attempts;
+            this.waiting = waiting;
+        }
+
+        @Override
+        public long slowCoordinatorDelay(Node node, SafeCommandStore safeStore, TxnId id, TimeUnit units, int attempt)
+        {
+            if (id.equals(txnId.get()))
+            {
+                if (attempt <= attempts)
+                    return units.convert(1, TimeUnit.SECONDS);
+                waiting.countDown();
+            }
+            return units.convert(2, TimeUnit.MINUTES);
+        }
+
+        @Override
+        public boolean isSlowCoordinator(long elapsed, TimeUnit units, TxnId id, int attempt)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Coordinates a transaction that only {@code nodeId} applies, and that the others cannot learn from it
+     */
+    private static TxnId applyOnlyOn(MockCluster cluster, int nodeId, Keys keys) throws InterruptedException
+    {
+        CountDownLatch isolated = new CountDownLatch(1);
+        cluster.networkFilter.addFilter(isId(idList(nodeId)), anyId(), message -> {
+            if (message instanceof Apply)
+                isolated.countDown();
+            return isolated.getCount() == 0;
+        });
+        TxnId txnId = cluster.get(nodeId).nextTxnIdWithDefaultFlags(keys, Txn.Kind.Write, Routable.Domain.Key);
+        cluster.get(nodeId).coordinate(txnId, writeTxn(keys)).begin((success, failure) -> {});
+        Assertions.assertTrue(isolated.await(10, TimeUnit.SECONDS));
+        return txnId;
+    }
+
     private static void recover(Node node, TxnId txnId, Keys keys) throws TopologyException
     {
         node.recover(txnId, InvalidIf.NotKnownToBeInvalid, node.computeRoute(txnId, keys), LatentStoreSelector.standard()).begin((success, failure) -> {});
@@ -128,6 +188,54 @@ public class DefaultProgressLogTest
     private static boolean isFor(Message message, Class<? extends Request> type, TxnId txnId)
     {
         return type.isInstance(message) && txnId.equals(type.cast(message).primaryTxnId());
+    }
+
+    @Test
+    void recoversOnceReadyToExecute() throws Throwable
+    {
+        recoversOnceReadyToExecute(false);
+    }
+
+    @Test
+    void anotherReplicaRecoversIfTheFirstFails() throws Throwable
+    {
+        recoversOnceReadyToExecute(true);
+    }
+
+    private static void recoversOnceReadyToExecute(boolean firstFails) throws Throwable
+    {
+        Keys blockedKeys = keys(9000);
+        // the home key is ready to execute at once, only the other one waits for the earlier transaction
+        Keys keys = keys(1000, 9000);
+        AtomicReference<TxnId> txnId = new AtomicReference<>();
+        AtomicReference<Node.Id> lastToRecover = new AtomicReference<>();
+        CountDownLatch waitingForTimer = new CountDownLatch(2), applied = new CountDownLatch(1);
+        try (MockCluster cluster = MockCluster.builder()
+                                              .nodes(3)
+                                              .agent(time -> new SlowRecoveryAgent(time, txnId, 4, waitingForTimer))
+                                              .build())
+        {
+            TxnId earlier = applyOnlyOn(cluster, 1, blockedKeys);
+            Node node = cluster.get(2);
+            txnId.set(node.nextTxnIdWithDefaultFlags(keys, Txn.Kind.Write, Routable.Domain.Key));
+            cluster.networkFilter.addFilter(anyId(), anyId(), message -> {
+                if (isFor(message, Apply.class, txnId.get()))
+                    applied.countDown();
+                if (isFor(message, BeginRecovery.class, txnId.get()))
+                    lastToRecover.set(((BeginRecovery) message).ballot.node);
+                return false;
+            });
+            node.coordinate(txnId.get(), writeTxn(keys)).begin((success, failure) -> {});
+            Assertions.assertTrue(waitingForTimer.await(30, TimeUnit.SECONDS));
+            Assertions.assertEquals(1, applied.getCount());
+
+            Node.Id first = lastToRecover.get();
+            if (firstFails)
+                cluster.networkFilter.addFilter(first::equals, anyId(), message -> isFor(message, CheckStatus.class, txnId.get()));
+
+            recover(node, earlier, blockedKeys);
+            Assertions.assertTrue(applied.await(10, TimeUnit.SECONDS), "Not recovered");
+        }
     }
 
     /**
@@ -187,6 +295,78 @@ public class DefaultProgressLogTest
             undecided.set(false);
             recover(node, txnId.get(), keys);
             Assertions.assertTrue(fetched.await(10, TimeUnit.SECONDS), "Not fetched");
+        }
+    }
+
+    @Test
+    void doesNotRecoverUntilAllShardsAreReadyToExecute() throws Throwable
+    {
+        // the home key is ready to execute at once, the other two wait for an earlier transaction each
+        Keys firstKeys = keys(4000), secondKeys = keys(7000), keys = keys(1000, 4000, 7000);
+        AtomicReference<TxnId> txnId = new AtomicReference<>();
+        AtomicInteger recoveries = new AtomicInteger();
+        CountDownLatch waitingForTimer = new CountDownLatch(3), reported = new CountDownLatch(1), applied = new CountDownLatch(1);
+        Topology topology = topology(1, shard(range(0, 3000), idList(1, 2, 3), idSet(1, 2, 3)),
+                                        shard(range(3000, 6000), idList(4, 5, 6), idSet(4, 5, 6)),
+                                        shard(range(6000, 9000), idList(7, 8, 9), idSet(7, 8, 9)));
+        try (MockCluster cluster = MockCluster.builder()
+                                              .nodes(9)
+                                              .topology(topology)
+                                              .agent(time -> new SlowRecoveryAgent(time, txnId, 4, waitingForTimer))
+                                              .build())
+        {
+            TxnId firstEarlier = applyOnlyOn(cluster, 4, firstKeys);
+            TxnId secondEarlier = applyOnlyOn(cluster, 7, secondKeys);
+            Node node = cluster.get(1);
+            txnId.set(node.nextTxnIdWithDefaultFlags(keys, Txn.Kind.Write, Routable.Domain.Key));
+            cluster.networkFilter.addFilter(anyId(), anyId(), message -> {
+                if (isFor(message, BeginRecovery.class, txnId.get()))
+                    recoveries.incrementAndGet();
+                if (isFor(message, Apply.class, txnId.get()))
+                    applied.countDown();
+                if (message instanceof AsyncAwaitComplete && ((AsyncAwaitComplete) message).txnId.equals(txnId.get()) && ((AsyncAwaitComplete) message).callbackId == HomeState.AWAITING_EXECUTION_CALLBACKID)
+                    reported.countDown();
+                return false;
+            });
+            node.coordinate(txnId.get(), writeTxn(keys)).begin((success, failure) -> {});
+            Assertions.assertTrue(waitingForTimer.await(30, TimeUnit.SECONDS));
+
+            int before = recoveries.get();
+            recover(cluster.get(5), firstEarlier, firstKeys);
+            Assertions.assertTrue(reported.await(10, TimeUnit.SECONDS), "Not reported");
+            Thread.sleep(3000);
+            Assertions.assertEquals(before, recoveries.get());
+
+            recover(cluster.get(8), secondEarlier, secondKeys);
+            Assertions.assertTrue(applied.await(10, TimeUnit.SECONDS), "Not recovered");
+        }
+    }
+
+    @Test
+    void recoversOnceMoreIfReadyToExecuteButUnsafeToRead() throws Throwable
+    {
+        Keys keys = keys(1000);
+        AtomicReference<TxnId> txnId = new AtomicReference<>();
+        Set<Ballot> recoveries = ConcurrentHashMap.newKeySet();
+        try (MockCluster cluster = MockCluster.builder()
+                                              .nodes(3)
+                                              .agent(time -> new SlowRecoveryAgent(time, txnId, 1, new CountDownLatch(1)))
+                                              .build())
+        {
+            for (Node node : cluster)
+                getUninterruptibly(node.commandStores().forEach("Test", keys.toParticipants(), 1, 1, safeStore -> safeStore.markUnsafeToRead(Ranges.of(range(0, 10000)))));
+
+            Node node = cluster.get(1);
+            txnId.set(node.nextTxnIdWithDefaultFlags(keys, Txn.Kind.Write, Routable.Domain.Key));
+            cluster.networkFilter.addFilter(anyId(), anyId(), message -> {
+                if (isFor(message, BeginRecovery.class, txnId.get()))
+                    recoveries.add(((BeginRecovery) message).ballot);
+                return false;
+            });
+            node.coordinate(txnId.get(), writeTxn(keys)).begin((success, failure) -> {});
+            Thread.sleep(8000);
+            // each replica recovers with its timer and once more
+            Assertions.assertTrue(recoveries.size() >= 2 && recoveries.size() <= 6, recoveries.size() + " recoveries");
         }
     }
 }
