@@ -51,14 +51,14 @@ public final class TopologyMismatch extends TopologyException
     {
         ActiveEpoch e = active.get(epoch);
         Topology topology = e.get(kind.isSyncPoint() ? ALL : LIVE);
-        if (topology.ranges.containsAll(keysOrRanges))
+        if (topology.ranges().containsAll(keysOrRanges))
             return null;
 
         String message;
-        if (kind.isSyncPoint() || !e.all.ranges.containsAll(keysOrRanges))
-            message = String.format("Txn attempted to access keys or ranges that are not known in the epoch %d (%s)", topology.epoch(), keysOrRanges.without(topology.ranges));
+        if (kind.isSyncPoint() || !e.all.ranges().containsAll(keysOrRanges))
+            message = String.format("Txn attempted to access keys or ranges that are not known in the epoch %d (%s)", topology.epoch(), keysOrRanges.without(topology.ranges()));
         else
-            message = String.format("Txn attempted to access keys or ranges that are being removed in epoch %d (%s)", topology.epoch(), keysOrRanges.without(e.all.ranges));
+            message = String.format("Txn attempted to access keys or ranges that are being removed in epoch %d (%s)", topology.epoch(), keysOrRanges.without(topology.ranges()));
 
         return new TopologyMismatch(message);
     }
