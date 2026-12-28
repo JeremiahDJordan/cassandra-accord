@@ -222,12 +222,6 @@ public class DurableBefore extends BTreeReducingRangeMap<DurableBefore.Entry>
         return BTreeReducingRangeMap.merge(a, b, DurableBefore.Entry::reduceMax, DurableBefore::construct);
     }
 
-    public static DurableBefore mergeIfDifferent(DurableBefore prev, DurableBefore input)
-    {
-        DurableBefore next = DurableBefore.merge(prev, input);
-        return next.equals(prev) ? prev : next;
-    }
-
     public HasOutcome min(TxnId txnId, Unseekables<?> unseekables)
     {
         return notDurableIfNull(foldlWithDefault(unseekables, DurableBefore.Entry::mergeMin, DurableBefore.Entry.NONE, null, txnId));
