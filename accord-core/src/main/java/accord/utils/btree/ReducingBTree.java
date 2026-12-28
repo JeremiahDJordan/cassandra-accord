@@ -157,7 +157,8 @@ public class ReducingBTree
                     return null;
 
                 advancePendingMerge();
-                result = coalesce(result);
+                // we may already have merged its start with the last entries of the tree
+                result = coalesce(maybeMoveStart(prev(), result));
                 if (result != null)
                     return result;
             }

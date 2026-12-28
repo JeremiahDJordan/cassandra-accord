@@ -42,6 +42,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 
 import static accord.api.ProtocolModifiers.isRangeEndInclusive;
+import static accord.utils.Property.qt;
 import static java.lang.Integer.MAX_VALUE;
 import static java.lang.Integer.MIN_VALUE;
 
@@ -456,6 +457,144 @@ public class BTreeReducingRangeMapTest
                     Assertions.assertEquals(canonFoldl, foldl, id);
                 }
             }
+        }
+    }
+
+    /**
+     * Unlike {@link Entry}, adjacent entries with the same value are joined. The value is a set of bits, so that different entries can
+     * become equal in a merge without being equal to the entry they are merged with.
+     */
+    static class ValueEntry extends ReducingBTree.Entry<ValueEntry>
+    {
+        final int value;
+
+        ValueEntry(RoutingKey start, RoutingKey end, int value)
+        {
+            super(start, end);
+            this.value = value;
+        }
+
+        @Override
+        public boolean equalsIgnoreRange(ValueEntry that)
+        {
+            return value == that.value;
+        }
+
+        @Override
+        public ValueEntry with(RoutingKey start, RoutingKey end)
+        {
+            return new ValueEntry(start, end, value);
+        }
+
+        static ValueEntry or(RoutingKey start, RoutingKey end, ValueEntry a, ValueEntry b)
+        {
+            return new ValueEntry(start, end, a.value | b.value);
+        }
+    }
+
+    @Test
+    public void testMergesThatJoinEntries()
+    {
+        // maps with one to three levels
+        qt().withExamples(5000).check(rs -> testMergesThatJoinEntries(rs, 10, 5));
+        qt().withExamples(20000).check(rs -> testMergesThatJoinEntries(rs, 100, 5));
+        qt().withExamples(1000).check(rs -> testMergesThatJoinEntries(rs, 3000, 5));
+    }
+
+    private static void testMergesThatJoinEntries(RandomSource rs, int size, int steps)
+    {
+        // expected[i] is the value of (i-1,i], or 0 if there is none
+        int[] expected = new int[size + 1];
+        BTreeReducingRangeMap<ValueEntry> map = new BTreeReducingRangeMap<>();
+        for (int step = 0; step < steps; step++)
+        {
+            // begin with many entries, and then merge ranges that can reach beyond them on both sides
+            int[] add = step == 0 ? manyRanges(rs, size) : randomValues(rs, size);
+            BTreeReducingRangeMap<ValueEntry> addMap = valueMap(add);
+            map = rs.nextBoolean() ? BTreeReducingRangeMap.merge(map, addMap, ValueEntry::or, BTreeReducingRangeMap::new)
+                                   : BTreeReducingRangeMap.merge(addMap, map, ValueEntry::or, BTreeReducingRangeMap::new);
+            for (int i = 1; i <= size; i++)
+                expected[i] |= add[i];
+            validate(map, expected);
+        }
+    }
+
+    private static int[] randomValues(RandomSource rs, int size)
+    {
+        switch (rs.nextInt(3))
+        {
+            default: throw new AssertionError();
+            case 0: return oneRange(rs, size);
+            case 1: return manyRanges(rs, size);
+            case 2: return manyKeys(rs, size);
+        }
+    }
+
+    private static int randomValue(RandomSource rs)
+    {
+        return rs.nextInt(1, 8);
+    }
+
+    private static int[] oneRange(RandomSource rs, int size)
+    {
+        int[] result = new int[size + 1];
+        int start = rs.nextBoolean() ? 1 : rs.nextInt(1, size + 1);
+        int end = rs.nextBoolean() ? size + 1 : rs.nextInt(start, size + 1) + 1;
+        Arrays.fill(result, start, end, randomValue(rs));
+        return result;
+    }
+
+    /**
+     * Ranges with and without gaps between them, in a random part
+     */
+    private static int[] manyRanges(RandomSource rs, int size)
+    {
+        int[] result = new int[size + 1];
+        int[] values = { randomValue(rs), randomValue(rs), randomValue(rs) };
+        int maxLength = rs.nextInt(1, 6), maxGap = rs.nextInt(1, 4), last = rs.nextInt(1, size + 1);
+        for (int start = rs.nextInt(1, last + 1); start <= last; )
+        {
+            int end = Math.min(last, start + rs.nextInt(maxLength)) + 1;
+            Arrays.fill(result, start, end, rs.pickInt(values));
+            start = end + rs.nextInt(maxGap);
+        }
+        return result;
+    }
+
+    private static int[] manyKeys(RandomSource rs, int size)
+    {
+        int[] result = new int[size + 1];
+        int last = rs.nextInt(1, size + 1);
+        for (int i = rs.nextInt(1, last + 1); i > 0; i--)
+            result[rs.nextInt(1, last + 1)] = randomValue(rs);
+        return result;
+    }
+
+    private static BTreeReducingRangeMap<ValueEntry> valueMap(int[] values)
+    {
+        try (BTreeReducingRangeMap.AnyBuilder<ValueEntry, BTreeReducingRangeMap<ValueEntry>> builder = new BTreeReducingRangeMap.AnyBuilder<>())
+        {
+            for (int start = 1, end; start < values.length; start = end)
+            {
+                for (end = start + 1; end < values.length && values[end] == values[start]; end++) {}
+                if (values[start] != 0)
+                    builder.append(new ValueEntry(rk(start - 1), rk(end - 1), values[start]));
+            }
+            return builder.build(BTreeReducingRangeMap::new);
+        }
+    }
+
+    private static void validate(BTreeReducingRangeMap<ValueEntry> map, int[] expected)
+    {
+        Assertions.assertTrue(BTreeReducingRangeMap.isWellFormed(map), map::toString);
+        int[] actual = new int[expected.length];
+        for (ValueEntry e : map)
+            Arrays.fill(actual, ((IntKey.Routing) e.start()).key + 1, ((IntKey.Routing) e.end()).key + 1, e.value);
+        Assertions.assertArrayEquals(expected, actual, map::toString);
+        for (int i = 1; i < expected.length; i++)
+        {
+            ValueEntry e = map.get(rk(i));
+            Assertions.assertEquals(expected[i], e == null ? 0 : e.value);
         }
     }
 }
