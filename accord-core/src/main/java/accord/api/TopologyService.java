@@ -19,6 +19,7 @@
 package accord.api;
 
 import accord.local.Node;
+import accord.primitives.Range;
 import accord.topology.Topology;
 import accord.utils.async.AsyncResult;
 
@@ -29,4 +30,10 @@ public interface TopologyService
 {
     AsyncResult<Topology> fetchTopologyForEpoch(long epoch);
     default void onStartup(Node node) {}
+
+    /**
+     * Whether {@code range} has been removed for good by {@code epoch}, so that nobody needs the outcome of its transactions any
+     * more. False if this isn't known yet for the epoch.
+     */
+    default boolean isRemoved(Range range, long epoch) { return false; }
 }

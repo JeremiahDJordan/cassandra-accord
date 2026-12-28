@@ -351,8 +351,12 @@ public class Node implements NodeCommandStoreService, UncaughtExceptionListener.
     public AsyncResult<?> markDurable(DurableBefore addDurableBefore)
     {
         // the epoch may be retired already, but what is durable stays so
-        return withEpochAtLeast(addDurableBefore.maxEpoch(), (AsyncExecutor)null, () -> persistDurableBefore.save(addDurableBefore).chain())
-               .beginAsResult();
+        return withEpochAtLeast(addDurableBefore.maxEpoch(), (AsyncExecutor)null, () -> {
+            DurableBefore newDurableBefore = DurableBefore.merge(durableBefore, addDurableBefore);
+            long epoch = topology.epoch();
+            DurableBefore removed = newDurableBefore.forRemovedRanges(range -> topology.topologyService().isRemoved(range, epoch), epoch);
+            return persistDurableBefore.save(DurableBefore.merge(addDurableBefore, removed)).chain();
+        }).beginAsResult();
     }
 
     @Override
