@@ -21,6 +21,16 @@ package accord.local;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import accord.impl.IntKey;
+import accord.primitives.Ranges;
+import accord.primitives.Routable;
+import accord.primitives.RoutingKeys;
+import accord.primitives.Txn;
+import accord.primitives.TxnId;
+import accord.utils.BTreeReducingRangeMap;
+
+import static accord.utils.Property.qt;
+
 public class DurableBeforeTest extends AbstractDurableBeforeTest
 {
     @Test
@@ -39,5 +49,52 @@ public class DurableBeforeTest extends AbstractDurableBeforeTest
     protected void assertTrue(boolean isTrue)
     {
         Assertions.assertTrue(isTrue);
+    }
+
+    /**
+     * The bounds of neighbouring ranges often differ only in one of their two parts, so an update can make them equal
+     */
+    @Test
+    public void testUpdatesThatJoinEntries()
+    {
+        qt().withExamples(20000).check(rs -> {
+            int size = rs.nextInt(40, 120);
+            long[] quorum = new long[size + 1], universal = new long[size + 1];
+            DurableBefore durableBefore = DurableBefore.EMPTY;
+            // one bound for a majority and many for all replicas, then updates that can reach beyond them on both sides
+            long majority = rs.nextInt(2, 10);
+            int last = rs.nextInt(20, size + 1);
+            for (int i = 0; i < last; i++)
+                durableBefore = update(durableBefore, quorum, universal, i, i + 1, majority, rs.nextInt(1, (int) majority + 1));
+            for (int i = 0; i < 4; i++)
+            {
+                int start = rs.nextBoolean() ? 0 : rs.nextInt(size);
+                int end = rs.nextBoolean() ? size : rs.nextInt(start, size) + 1;
+                long q = rs.nextInt(1, 12);
+                durableBefore = update(durableBefore, quorum, universal, start, end, q, rs.nextInt(1, (int) q + 1));
+                Assertions.assertTrue(BTreeReducingRangeMap.isWellFormed(durableBefore));
+                for (int k = 1; k <= size; k++)
+                {
+                    DurableBefore.Entry entry = durableBefore.minEntry(RoutingKeys.of(IntKey.routing(k)));
+                    assertEquals(quorum[k], entry.quorum.hlc());
+                    assertEquals(universal[k], entry.universal.hlc());
+                }
+            }
+        });
+    }
+
+    private static DurableBefore update(DurableBefore durableBefore, long[] quorum, long[] universal, int start, int end, long q, long u)
+    {
+        for (int k = start + 1; k <= end; k++)
+        {
+            quorum[k] = Math.max(quorum[k], q);
+            universal[k] = Math.max(universal[k], u);
+        }
+        return durableBefore.update(Ranges.of(IntKey.range(start, end)), syncId(q), syncId(u));
+    }
+
+    private static TxnId syncId(long hlc)
+    {
+        return new TxnId(1, hlc, 0, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, new Node.Id(1));
     }
 }
