@@ -510,15 +510,21 @@ public abstract class InMemoryCommandStore extends CommandStore
     protected <T> T executeInContext(InMemoryCommandStore commandStore, ExecutionContext executionContext, @Nullable CommandsForRangeLoad cfrLoad, Function<? super SafeCommandStore, T> function)
     {
         SafeCommandStore safeStore = commandStore.beginOperation(executionContext, cfrLoad);
+        T result;
         try
         {
-            return function.apply(safeStore);
+            result = function.apply(safeStore);
         }
         // for history: we don't want to wrap exceptions here as we can't then handle the specific exception effectively
         finally
         {
             commandStore.completeOperation(safeStore);
         }
+
+        Runnable afterSuccess = safeStore.afterSuccess();
+        if (afterSuccess != null)
+            afterSuccess.run();
+        return result;
     }
 
     protected <T> void executeInContext(InMemoryCommandStore commandStore, ExecutionContext context, @Nullable CommandsForRangeLoad cfrLoad, Function<? super SafeCommandStore, T> function, BiConsumer<? super T, Throwable> callback)

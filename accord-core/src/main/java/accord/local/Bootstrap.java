@@ -339,7 +339,7 @@ class Bootstrap
                     notRefusing.trySuccess(null);
                 }
                 commandStore.unsafeSetMaxConflicts(commandStore.unsafeGetMaxConflicts().update(upsertMaxConflicts));
-                commandStore.readyToCoordinate(allValid, epoch)
+                commandStore.readyToCoordinate(safeStore.redundantBefore(), allValid, epoch)
                             .invoke(coordinate.settingCallback())
                             .invokeIfSuccess(() -> {
                                 if (refusing)

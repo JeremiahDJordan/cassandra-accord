@@ -21,9 +21,11 @@ package accord.messages;
 import javax.annotation.Nullable;
 
 import accord.api.Data;
+import accord.api.LocalListeners.Registered;
 import accord.local.Command;
 import accord.local.LogFaultException;
 import accord.local.Node;
+import accord.local.SafeCommand;
 import accord.local.SafeCommandStore;
 import accord.primitives.Participants;
 import accord.primitives.Ranges;
@@ -31,6 +33,7 @@ import accord.primitives.Timestamp;
 import accord.primitives.TxnId;
 import accord.topology.Topologies;
 import accord.utils.Invariants;
+import accord.utils.async.Cancellable;
 
 import static accord.messages.MessageType.StandardMessage.WAIT_UNTIL_APPLIED_REQ;
 import static accord.primitives.SaveStatus.Applied;
@@ -101,12 +104,43 @@ public class WaitUntilApplied extends ReadData
     }
 
     @Override
+    public boolean notify(SafeCommandStore safeStore, SafeCommand safeCommand)
+    {
+        if (!isPending() || actionFor(safeCommand.current()) != StoreAction.EXECUTE)
+            return super.notify(safeStore, safeCommand);
+
+        read(safeStore, safeCommand.current());
+        // the task that applies the command can still fail, and then we have to be notified again
+        return true;
+    }
+
+    @Override
     protected void read(SafeCommandStore safeStore, Command command)
     {
         long retryInLaterEpoch = ReadEphemeralTxnData.retryInLaterEpoch(executeAtEpoch, safeStore, command);
-        if (retryInLaterEpoch > this.retryInLaterEpoch)
-            this.retryInLaterEpoch = retryInLaterEpoch;
-        onOneSuccess(safeStore.commandStore().id(), unavailable(safeStore, command, executeAtEpoch));
+        int storeId = safeStore.commandStore().id();
+        Ranges unavailable = unavailable(safeStore, command, executeAtEpoch);
+        safeStore.afterSuccess(() -> onApplied(storeId, unavailable, retryInLaterEpoch));
+    }
+
+    private void onApplied(int storeId, Ranges unavailable, long retryInLaterEpoch)
+    {
+        Registered cancelSelf;
+        Cancellable clear;
+        synchronized (this)
+        {
+            // the request can have ended meanwhile, or have been notified more than once
+            if (!isPending() || !waitingOn.contains(storeId))
+                return;
+
+            if (retryInLaterEpoch > this.retryInLaterEpoch)
+                this.retryInLaterEpoch = retryInLaterEpoch;
+            cancelSelf = listeners.remove(storeId);
+            clear = onOneSuccessInternal(storeId, unavailable);
+        }
+        if (cancelSelf != null)
+            cancelSelf.cancel();
+        cleanup(clear);
     }
 
     @Override
