@@ -44,6 +44,7 @@ import accord.utils.SortedListMap;
 import static accord.coordinate.tracking.RequestStatus.Failed;
 import static accord.coordinate.tracking.RequestStatus.Success;
 import static accord.primitives.Routables.Slice.Minimal;
+import static accord.topology.SelectShards.ALL;
 
 public class CollectLatestDeps extends AbstractCoordination<Route<?>, List<LatestDeps>, GetLatestDepsReply, GetLatestDepsReply>
 {
@@ -66,7 +67,7 @@ public class CollectLatestDeps extends AbstractCoordination<Route<?>, List<Lates
         CollectLatestDeps collect;
         try
         {
-            Topologies topologies = node.topology().active().withUnsyncedEpochs(route, txnId, executeAt);
+            Topologies topologies = node.topology().active().withUnsyncedEpochs(route, txnId, executeAt, ALL);
             collect = new CollectLatestDeps(node, topologies, txnId, route, ballot, executeAt, callback);
         }
         catch (Throwable t)

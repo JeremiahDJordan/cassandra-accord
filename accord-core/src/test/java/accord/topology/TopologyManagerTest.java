@@ -178,6 +178,26 @@ public class TopologyManagerTest
         Assertions.assertEquals(Collections.singletonMap(2L, Ranges.of(dropped.range)), reported);
     }
 
+    @Test
+    void refusesTransactionOnRangePendingRemoval() throws TopologyException
+    {
+        Shard live = shard(range(0, 100), idList(1, 2, 3)), dropped = shard(range(100, 200), idList(1, 2, 3));
+        Shard dropping = Shard.create(dropped.range, dropped.nodes, idSet(1, 2, 3), new TinyEnumSet<>(Shard.Flag.PENDING_REMOVAL));
+        TopologyManager tm = createTopologyManager();
+        tm.reportTopology(topology(1, live, dropped));
+        tm.reportTopology(topology(2, live, dropping));
+
+        RoutingKeys both = keys(50, 150).toParticipants(), onlyLive = keys(50).toParticipants();
+        Assertions.assertNull(TopologyMismatch.checkForMismatch(1, tm.active(), both, Txn.Kind.Write));
+        Assertions.assertNotNull(TopologyMismatch.checkForMismatch(2, tm.active(), both, Txn.Kind.Write));
+        Assertions.assertNull(TopologyMismatch.checkForMismatch(2, tm.active(), onlyLive, Txn.Kind.Write));
+        Assertions.assertNull(TopologyMismatch.checkForMismatch(2, tm.active(), both, Txn.Kind.ExclusiveSyncPoint));
+
+        Assertions.assertThrows(TopologyMismatch.class, () -> tm.active().preciseEpochs(both, 2, 2, SelectShards.LIVE));
+        Assertions.assertEquals(1, tm.active().preciseEpochs(onlyLive, 2, 2, SelectShards.LIVE).current().size());
+        Assertions.assertEquals(2, tm.active().preciseEpochs(both, 2, 2, ALL).current().size());
+    }
+
     private static TxnId syncPoint(long epoch)
     {
         return new TxnId(epoch, 1, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, ID);
