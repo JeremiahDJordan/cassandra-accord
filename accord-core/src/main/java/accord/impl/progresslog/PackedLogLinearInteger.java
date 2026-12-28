@@ -54,10 +54,9 @@ public class PackedLogLinearInteger
         int result = (value >>> 1) | (highBits << numberOfLowBits);
         // then increment by any rounding bit, permitting this to overflow and increment our highBits
         result += value & 1;
-        // in case of overflow, saturate our high and low bits
-        if (result >= 1 << numberOfBits)
-            return -1 >>> (32 - numberOfBits);
-        return result;
+        // saturate if the bits overflow, or if decode would shift the leading bit into the sign bit
+        int limit = Math.min(1 << numberOfBits, (Integer.SIZE - numberOfLowBits) << numberOfLowBits);
+        return Math.min(result, limit - 1);
     }
 
     public static int decode(int encoded, int lowBits)
