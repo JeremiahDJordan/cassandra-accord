@@ -27,21 +27,51 @@ public class PackedLogLinearIntegerTest
     public void test()
     {
         testCycle("10011", "10100", 3, 5);
-        for (int l = 0, h = 1; l <= 10 ; h = (h == 4 ? 1 : h + 1), l += (h == 1 ? 1 : 0))
+        for (int h = 1; h <= 5; h++)
         {
-            int highestBitPosition = ((1 << h) - 2 + l);
-            int highestBit = 1 << highestBitPosition;
-            int highestValue = highestBit + (((1 << l) - 1) << (highestBitPosition - l));
-            testExactCycle(0, l, h);
-            testExactCycle(1, l, h);
-            testExactCycle((1 << l) - 1, l, h);
-            testExactCycle(highestBit, l, h);
-            testExactCycle(highestValue, l, h);
-            testCycle(highestValue + 1, highestValue, l, h);
-            if (l >= 1)
+            for (int l = 0; l + h <= 30; l++)
             {
-                testExactCycle((1 << (l - 1)) - 1, l, h);
-                testExactCycle((1 << (l - 1)), l, h);
+                int highestBitPosition = Math.min(30, (1 << h) - 2 + l);
+                int highestBit = 1 << highestBitPosition;
+                int highestValue = highestBit + (((1 << l) - 1) << (highestBitPosition - l));
+                testRange(l, l + h, highestValue);
+                testExactCycle(0, l, h);
+                testExactCycle(1, l, h);
+                testExactCycle((1 << l) - 1, l, h);
+                testExactCycle(highestBit, l, h);
+                testExactCycle(highestValue, l, h);
+                testCycle(highestValue + 1, highestValue, l, h);
+                if (l >= 1)
+                {
+                    testExactCycle((1 << (l - 1)) - 1, l, h);
+                    testExactCycle((1 << (l - 1)), l, h);
+                }
+            }
+        }
+    }
+
+    private void testRange(int lowBits, int bits, int highestValue)
+    {
+        int previous = 0;
+        for (int bit = 0; bit < 31; bit++)
+        {
+            int first = 1 << bit;
+            int last = first + (first - 1);
+            int error = first >>> (lowBits + 1);
+            // Sample either side of the rounding boundary below each power of two.
+            int[] samples = error == 0 ? new int[] { first, last }
+                                       : new int[] { first, last - error, last - error + 1, last };
+            for (int value : samples)
+            {
+                int encoded = PackedLogLinearInteger.encode(value, lowBits, bits);
+                int decoded = PackedLogLinearInteger.decode(encoded, lowBits);
+                String context = "value=" + value + ", lowBits=" + lowBits + ", bits=" + bits + ", decoded=" + decoded;
+                Assertions.assertTrue(decoded >= previous, context);
+                if (value >= highestValue)
+                    Assertions.assertEquals(highestValue, decoded, context);
+                else
+                    Assertions.assertTrue(Math.abs(decoded - value) <= error, context);
+                previous = decoded;
             }
         }
     }
