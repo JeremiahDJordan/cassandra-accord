@@ -64,7 +64,8 @@ public class AwaitTracker extends AbstractTracker<AwaitTracker.AwaitShardTracker
         // return true iff hasFailed()
         public ShardOutcomes onFailure(Object ignore)
         {
-            if (--inFlight > 0)
+            // we have already succeeded once a replica is ready
+            if (--inFlight > 0 || ready > 0)
                 return NoChange;
             return hasFailed() ? Fail : Success;
         }
@@ -81,7 +82,7 @@ public class AwaitTracker extends AbstractTracker<AwaitTracker.AwaitShardTracker
 
         boolean hasFailed()
         {
-            return inFlight == 0 && notReady == 0;
+            return inFlight == 0 && notReady == 0 && ready == 0;
         }
 
         @Override
