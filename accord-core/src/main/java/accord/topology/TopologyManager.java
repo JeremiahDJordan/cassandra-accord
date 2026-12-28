@@ -180,16 +180,17 @@ public class TopologyManager
             ActiveEpoch e = active.ifExists(epoch);
             if (txnId != null)
             {
-                if (e != null)
-                {
-                    ranges = ranges.without(e.addedRanges);
-                    if (ranges.isEmpty())
-                        return;
-                }
-
                 // if we're retiring only ranges that are no longer live, we can retire the declaration epoch; otherwise we only retire the prior epoch
-                if (e == null || e.live.ranges.intersects(ranges))
+                if (e == null || e.live.ranges().intersects(ranges))
+                {
+                    if (e != null)
+                    {
+                        ranges = ranges.without(e.addedRanges);
+                        if (ranges.isEmpty())
+                            return;
+                    }
                     e = active.ifExists(--epoch);
+                }
             }
 
             if (e != null)

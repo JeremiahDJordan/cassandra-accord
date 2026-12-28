@@ -38,6 +38,7 @@ import accord.api.ProtocolModifiers;
 import accord.api.VisibleForImplementation;
 import accord.local.Node;
 import accord.primitives.EpochSupplier;
+import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.RoutableKey;
 import accord.primitives.Routables;
@@ -274,6 +275,19 @@ public final class ActiveEpochs implements Iterable<ActiveEpoch>
             ranges = ranges.without(earliest);
         }
         return owned;
+    }
+
+    /**
+     * Whether any shard of these epochs intersects with {@code range}
+     */
+    public boolean intersects(Range range)
+    {
+        for (ActiveEpoch epoch : epochs)
+        {
+            if (epoch.all().ranges().intersects(range))
+                return true;
+        }
+        return false;
     }
 
     public ActiveEpoch get(long epoch) throws TopologyException
