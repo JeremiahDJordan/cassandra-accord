@@ -37,6 +37,7 @@ import accord.impl.TestAgent;
 import accord.impl.mock.MockCluster;
 import accord.impl.mock.Network;
 import accord.impl.mock.SimpleMessageSink;
+import accord.local.CommandStore;
 import accord.local.CommandStores.LatentStoreSelector;
 import accord.local.Node;
 import accord.local.SafeCommandStore;
@@ -56,10 +57,12 @@ import accord.primitives.Keys;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.Routable;
+import accord.primitives.SaveStatus;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.topology.Topology;
 import accord.topology.TopologyException;
+import accord.topology.TopologyManager;
 import accord.utils.async.Cancellable;
 
 import static accord.NetworkFilter.anyId;
@@ -73,6 +76,11 @@ import static accord.Utils.writeTxn;
 import static accord.impl.IntKey.keys;
 import static accord.impl.IntKey.range;
 import static accord.utils.async.AsyncChainUtils.getUninterruptibly;
+import static java.util.concurrent.TimeUnit.HOURS;
+import static java.util.concurrent.TimeUnit.MICROSECONDS;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class DefaultProgressLogTest
 {
@@ -368,5 +376,32 @@ public class DefaultProgressLogTest
             // each replica recovers with its timer and once more
             Assertions.assertTrue(recoveries.size() >= 2 && recoveries.size() <= 6, recoveries.size() + " recoveries");
         }
+    }
+
+    @Test
+    public void testTimersAnHourApart()
+    {
+        MockCluster.Clock clock = new MockCluster.Clock(1);
+        Node node = mock(Node.class);
+        CommandStore store = mock(CommandStore.class);
+        TopologyManager topology = mock(TopologyManager.class);
+        when(topology.epoch()).thenReturn(1L);
+        when(node.topology()).thenReturn(topology);
+        when(node.recentElapsed(MICROSECONDS)).thenAnswer(ignore -> MILLISECONDS.toMicros(clock.now()));
+        TestAgent agent = new TestAgent.RethrowAgent(clock);
+        when(node.agent()).thenReturn(agent);
+        when(store.agent()).thenReturn(agent);
+
+        DefaultProgressLog log = new DefaultProgressLog(node, store);
+        log.unsafeStart();
+        TxnState state = log.ensure(clock.idForNode(1, 1));
+        state.waiting().setBlockedUntil(null, log, BlockedUntil.CanApply);
+        clock.increment(HOURS.toMillis(1));
+        state.home().set(null, log, HomePhase.Undecided, Progress.Queued);
+        log.accept(null);
+
+        state.waiting().record(log, SaveStatus.Applied);
+        Assertions.assertFalse(log.isWaitingStateActive(state.txnId));
+        Assertions.assertEquals(1, log.pendingHome());
     }
 }
