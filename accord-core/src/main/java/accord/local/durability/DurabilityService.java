@@ -297,8 +297,10 @@ public class DurabilityService implements TopologyListener
             e = epochs.getKnown(epochs.minEpoch());
         }
 
+        Ranges allRetired = e.retired();
+        // a sync point can be for a part of a shard, whose scheduler is still needed for the rest
         Ranges retiredAndRemoved = e.all().foldl(retiredRanges, (shard, rs, i) -> {
-            if (shard.is(Shard.Flag.PENDING_REMOVAL))
+            if (shard.is(Shard.Flag.PENDING_REMOVAL) && allRetired.containsAll(Ranges.of(shard.range)))
                 return rs.with(Ranges.of(shard.range));
             return rs;
         }, Ranges.EMPTY);

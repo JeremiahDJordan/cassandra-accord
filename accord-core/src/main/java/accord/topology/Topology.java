@@ -472,49 +472,29 @@ public class Topology
             // we cannot increment ai to avoid missing a match with a second bi
             int ailim = 0;
 
-            if (subsetOfRanges == ranges)
+            while (true)
             {
-                while (true)
+                long abi = as.findNextIntersection(ai, bs, bi);
+                if (abi < 0)
                 {
-                    long abi = as.findNextIntersection(ai, bs, bi);
-                    if (abi < 0)
-                    {
-                        if (ailim < as.size() && ifMissing != null)
-                            throw ifMissing.apply("Range not found for " + as.get(ailim));
-                        break;
-                    }
-
-                    ai = (int)abi;
-                    if (ailim < ai && ifMissing != null)
+                    if (ailim < as.size() && ifMissing != null)
                         throw ifMissing.apply("Range not found for " + as.get(ailim));
-
-                    bi = (int)(abi >>> 32);
-                    if (count == newSubset.length)
-                        newSubset = cachedInts.resize(newSubset, count, count * 2);
-                    newSubset[count++] = bi;
-
-                    ailim = as.findNext(ai + 1, bs.get(bi), FLOOR);
-                    if (ailim < 0) ailim = -1 - ailim;
-                    else ailim++;
-                    ++bi;
+                    break;
                 }
-            }
-            else
-            {
-                while (true)
-                {
-                    long abi = as.findNextIntersection(ai, bs, bi);
-                    if (abi < 0)
-                        break;
 
-                    ai = (int)abi;
-                    bi = (int)(abi >>> 32);
-                    if (count == newSubset.length)
-                        newSubset = cachedInts.resize(newSubset, count, count * 2);
-                    newSubset[count++] = this.supersetIndexes[bi];
+                ai = (int)abi;
+                if (ailim < ai && ifMissing != null)
+                    throw ifMissing.apply("Range not found for " + as.get(ailim));
 
-                    ++bi;
-                }
+                bi = (int)(abi >>> 32);
+                if (count == newSubset.length)
+                    newSubset = cachedInts.resize(newSubset, count, count * 2);
+                newSubset[count++] = supersetIndexes[bi];
+
+                ailim = as.findNext(ai + 1, bs.get(bi), FLOOR);
+                if (ailim < 0) ailim = -1 - ailim;
+                else ailim++;
+                ++bi;
             }
         }
         catch (Throwable t)

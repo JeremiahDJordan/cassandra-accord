@@ -18,12 +18,17 @@
 
 package accord.local;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.BiFunction;
+import java.util.function.Predicate;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import accord.api.RoutingKey;
 import accord.primitives.AbstractRanges;
+import accord.primitives.Range;
+import accord.primitives.Ranges;
 import accord.primitives.Routables;
 import accord.primitives.Status.Durability.HasOutcome;
 import accord.primitives.TxnId;
@@ -194,6 +199,38 @@ public class DurableBefore extends BTreeReducingRangeMap<DurableBefore.Entry>
         this.min = min;
     }
 
+    /**
+     * The bounds for the ranges that are removed, for instance those of a dropped table, that keep them from holding back the
+     * minimum of the others, as no sync point moves them forward. None is later than {@code epoch}, so if a range is added again,
+     * its new transactions are from a later epoch than its bound here.
+     */
+    DurableBefore forRemovedRanges(Predicate<Range> isRemoved, long epoch)
+    {
+        DurableBefore.Entry min = null;
+        List<DurableBefore.Entry> removed = new ArrayList<>();
+        for (DurableBefore.Entry e : BTree.<DurableBefore.Entry>iterable(tree))
+        {
+            DurableBefore.Entry next = min == null ? e : DurableBefore.Entry.min(min, e);
+            if (next == min)
+                continue;
+
+            // a range with a later bound may not be known here yet
+            if (e.quorum.epoch() <= epoch && isRemoved.test(e.toPlainRange())) removed.add(e);
+            else min = next;
+        }
+
+        if (min == null || min.quorum.epoch() > epoch)
+            return EMPTY;
+
+        List<Range> raise = new ArrayList<>();
+        for (DurableBefore.Entry e : removed)
+        {
+            if (DurableBefore.Entry.max(e, min) != e)
+                raise.add(e.toPlainRange());
+        }
+        return create(Ranges.of(raise.toArray(new Range[0])), min.quorum, min.universal);
+    }
+
     public static DurableBefore create(AbstractRanges ranges, @Nonnull TxnId majority, @Nonnull TxnId universal)
     {
         return create(ranges, new DurableBefore.Entry(majority, universal));
@@ -220,12 +257,6 @@ public class DurableBefore extends BTreeReducingRangeMap<DurableBefore.Entry>
     public static DurableBefore merge(DurableBefore a, DurableBefore b)
     {
         return BTreeReducingRangeMap.merge(a, b, DurableBefore.Entry::reduceMax, DurableBefore::construct);
-    }
-
-    public static DurableBefore mergeIfDifferent(DurableBefore prev, DurableBefore input)
-    {
-        DurableBefore next = DurableBefore.merge(prev, input);
-        return next.equals(prev) ? prev : next;
     }
 
     public HasOutcome min(TxnId txnId, Unseekables<?> unseekables)

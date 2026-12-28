@@ -38,6 +38,7 @@ import accord.api.ProtocolModifiers;
 import accord.api.VisibleForImplementation;
 import accord.local.Node;
 import accord.primitives.EpochSupplier;
+import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.RoutableKey;
 import accord.primitives.Routables;
@@ -230,11 +231,12 @@ public final class ActiveEpochs implements Iterable<ActiveEpoch>
             }
         }
 
-        Ranges cur = f.apply(epochs[i++], ranges);
-        Ranges report = epoch <= currentEpoch ? cur : ranges;
-        while (!cur.isEmpty() && i < epochs.length)
-            cur = f.apply(epochs[i++], cur);
-        return report;
+        Ranges report = f.apply(epochs[i], ranges);
+        // the epochs before don't have the ranges that were added in this one
+        Ranges earlier = report.without(epochs[i].addedRanges);
+        while (!earlier.isEmpty() && ++i < epochs.length)
+            earlier = f.apply(epochs[i], earlier).without(epochs[i].addedRanges);
+        return epoch <= currentEpoch ? report : ranges;
     }
 
     /**
@@ -255,6 +257,19 @@ public final class ActiveEpochs implements Iterable<ActiveEpoch>
     Ranges retired(Ranges ranges, long epoch)
     {
         return closedOrRetired(ranges, epoch, ActiveEpoch::recordRetired);
+    }
+
+    /**
+     * Whether any shard of these epochs intersects with {@code range}
+     */
+    public boolean intersects(Range range)
+    {
+        for (ActiveEpoch epoch : epochs)
+        {
+            if (epoch.all().ranges().intersects(range))
+                return true;
+        }
+        return false;
     }
 
     public ActiveEpoch get(long epoch) throws TopologyException

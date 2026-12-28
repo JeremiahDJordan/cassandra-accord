@@ -172,7 +172,7 @@ public final class ActiveEpoch
         Ranges add = ranges.slice(all.ranges, Minimal);
         closed = closed.union(MERGE_ADJACENT, add);
         Invariants.require(closed.mergeTouching() == closed);
-        return ranges.without(addedRanges);
+        return ranges;
     }
 
     // returns those ranges that weren't already retired, so that they can be propagated to lower epochs
@@ -187,7 +187,7 @@ public final class ActiveEpoch
         retired = retired.union(MERGE_ADJACENT, add);
         Invariants.require(closed.mergeTouching() == closed);
         Invariants.require(retired.mergeTouching() == retired);
-        return ranges.without(addedRanges);
+        return ranges;
     }
 
     public Topology all()

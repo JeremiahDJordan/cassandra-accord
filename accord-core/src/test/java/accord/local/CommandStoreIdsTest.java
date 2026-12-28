@@ -39,7 +39,9 @@ import static accord.Utils.id;
 import static accord.Utils.idList;
 import static accord.Utils.shard;
 import static accord.Utils.topology;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class CommandStoreIdsTest
@@ -63,6 +65,35 @@ public class CommandStoreIdsTest
         Topology owned = topology(1, shard(KEPT, idList(1, 2)), shard(LOST, idList(1, 2)));
         Topology lost = topology(2, shard(KEPT, idList(1, 2)), shard(LOST, idList(2, 3)));
         assertNewIdsAfterRestart(owned, lost, 4, topology(3, shard(KEPT, idList(1, 2)), shard(LOST, idList(1, 2))));
+    }
+
+    @Test
+    public void resetTopologyWithDeletedStoreIds()
+    {
+        Topology owned = topology(1, shard(KEPT, idList(1, 2)), shard(LOST, idList(1, 2)));
+        Topology lost = topology(2, shard(KEPT, idList(1, 2)), shard(LOST, idList(2, 3)));
+        Topology regained = topology(3, shard(KEPT, idList(1, 2)), shard(LOST, idList(1, 2)));
+        Node node = start(owned);
+        try
+        {
+            node.commandStores().updateTopology(node, lost);
+            node.commandStores().removeCommandStoresBefore(2);
+            assertEquals(4, node.commandStores().count());
+            node.commandStores().updateTopology(node, regained);
+            int[] ids = node.commandStores().ids();
+            assertTrue(ids.length > 4);
+            assertTrue(ids[ids.length - 1] >= ids.length);
+
+            Journal.TopologyUpdate update = node.commandStores().current().asTopologyUpdate();
+            node.commandStores().resetTopology(update);
+            assertArrayEquals(ids, node.commandStores().ids());
+            for (int id : ids)
+                assertNotNull(node.commandStores().forId(id));
+        }
+        finally
+        {
+            stop(node);
+        }
     }
 
     private void assertNewIdsAfterRestart(Topology owned, Topology lost, int remaining, Topology regained)

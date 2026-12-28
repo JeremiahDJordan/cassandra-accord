@@ -21,6 +21,7 @@ package accord.topology;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -39,6 +40,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import accord.api.MessageSink;
+import accord.api.TopologyListener;
 import accord.burn.TopologyUpdates;
 import accord.impl.AbstractAsyncExecutor;
 import accord.impl.DefaultTimeouts;
@@ -49,7 +51,10 @@ import accord.local.Node;
 import accord.local.ShardDistributor;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
+import accord.primitives.Routable;
 import accord.primitives.RoutingKeys;
+import accord.primitives.Txn;
+import accord.primitives.TxnId;
 import accord.primitives.Unseekables;
 import accord.utils.AccordGens;
 import accord.utils.Gen;
@@ -57,6 +62,7 @@ import accord.utils.Gens;
 import accord.utils.RandomSource;
 
 import accord.utils.SortedArrays.SortedArrayList;
+import accord.utils.TinyEnumSet;
 import org.agrona.collections.Long2ObjectHashMap;
 
 import static accord.Utils.createNode;
@@ -131,6 +137,70 @@ public class TopologyManagerTest
 
         tm.onReadyToCoordinate(id(2), 2);
         Assertions.assertTrue(tm.unsafeGetActiveEpoch(2).isQuorumReady());
+    }
+
+    @Test
+    void retiresLastEpochOfRemovedRange()
+    {
+        Shard live = shard(range(0, 100), idList(1, 2, 3)), dropped = shard(range(100, 200), idList(1, 2, 3));
+        Shard dropping = Shard.create(dropped.range, dropped.nodes, idSet(1, 2, 3), new TinyEnumSet<>(Shard.Flag.PENDING_REMOVAL));
+        TopologyManager tm = createTopologyManager();
+        tm.reportTopology(topology(1, live, dropped));
+        tm.reportTopology(topology(2, live, dropping));
+        tm.reportTopology(topology(3, live));
+
+        // the replicas have applied a sync point of epoch 2 for the dropped range
+        tm.onEpochRetired(Ranges.of(dropped.range), syncPoint(2));
+        Assertions.assertEquals(Ranges.of(dropped.range), tm.active().getKnown(1).retired());
+        Assertions.assertEquals(Ranges.of(dropped.range), tm.active().getKnown(2).retired());
+
+        // one for a live range only retires the epochs before
+        tm.onEpochRetired(Ranges.of(live.range), syncPoint(2));
+        Assertions.assertEquals(Ranges.of(dropped.range), tm.active().getKnown(2).retired());
+        tm.onEpochRetired(Ranges.of(live.range), syncPoint(3));
+        Assertions.assertEquals(3, tm.active().minEpoch());
+
+        // after a restart, all ranges of the first epoch count as added
+        tm = createTopologyManager();
+        tm.reportTopology(topology(2, live, dropping));
+        tm.reportTopology(topology(3, live));
+        Map<Long, Ranges> reported = new HashMap<>();
+        tm.addListener(new TopologyListener()
+        {
+            @Override
+            public void onEpochRetired(Ranges ranges, long epoch, @Nullable Topology topology)
+            {
+                reported.put(epoch, ranges);
+            }
+        });
+        tm.onEpochRetired(Ranges.of(dropped.range), syncPoint(2));
+        Assertions.assertEquals(Ranges.of(dropped.range), tm.active().getKnown(2).retired());
+        Assertions.assertEquals(Collections.singletonMap(2L, Ranges.of(dropped.range)), reported);
+    }
+
+    @Test
+    void refusesTransactionOnRangePendingRemoval() throws TopologyException
+    {
+        Shard live = shard(range(0, 100), idList(1, 2, 3)), dropped = shard(range(100, 200), idList(1, 2, 3));
+        Shard dropping = Shard.create(dropped.range, dropped.nodes, idSet(1, 2, 3), new TinyEnumSet<>(Shard.Flag.PENDING_REMOVAL));
+        TopologyManager tm = createTopologyManager();
+        tm.reportTopology(topology(1, live, dropped));
+        tm.reportTopology(topology(2, live, dropping));
+
+        RoutingKeys both = keys(50, 150).toParticipants(), onlyLive = keys(50).toParticipants();
+        Assertions.assertNull(TopologyMismatch.checkForMismatch(1, tm.active(), both, Txn.Kind.Write));
+        Assertions.assertNotNull(TopologyMismatch.checkForMismatch(2, tm.active(), both, Txn.Kind.Write));
+        Assertions.assertNull(TopologyMismatch.checkForMismatch(2, tm.active(), onlyLive, Txn.Kind.Write));
+        Assertions.assertNull(TopologyMismatch.checkForMismatch(2, tm.active(), both, Txn.Kind.ExclusiveSyncPoint));
+
+        Assertions.assertThrows(TopologyMismatch.class, () -> tm.active().preciseEpochs(both, 2, 2, SelectShards.LIVE));
+        Assertions.assertEquals(1, tm.active().preciseEpochs(onlyLive, 2, 2, SelectShards.LIVE).current().size());
+        Assertions.assertEquals(2, tm.active().preciseEpochs(both, 2, 2, ALL).current().size());
+    }
+
+    private static TxnId syncPoint(long epoch)
+    {
+        return new TxnId(epoch, 1, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, ID);
     }
 
     /**
