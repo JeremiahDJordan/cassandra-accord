@@ -31,7 +31,9 @@ import accord.api.ProgressLog.BlockedUntil;
 import accord.api.RemoteListeners;
 import accord.api.Timeouts;
 import accord.local.Command;
+import accord.local.CommandStore;
 import accord.local.Commands;
+import accord.local.ExecutionContext;
 import accord.local.Node;
 import accord.local.Node.Id;
 import accord.local.SafeCommand;
@@ -206,6 +208,7 @@ public class Await extends AbstractRequest<Participants<?>, Void> implements Req
 
     // we use exactly -1 to make serialization easy (can increment by 1 and store a non-negative integer)
     private static final int SYNCHRONOUS_CALLBACKID = -1;
+    private static final int[] NO_STORES = new int[0];
     protected boolean unavailable;
 
     public Await(Id to, Topologies topologies, TxnId txnId, Participants<?> participants, Until until, int callbackId, boolean notifyProgressLog)
@@ -260,7 +263,9 @@ public class Await extends AbstractRequest<Participants<?>, Void> implements Req
         }
 
         participants = Commands.supplementParticipants(safeStore, safeCommand, participants).participants();
-        if (participants.stillTouches().isEmpty())
+        // without the progress log nothing here would ever fetch a transaction that we do not know
+        boolean isUnknown = callbackId >= 0 && !notifyProgressLog && command.saveStatus().isUninitialised();
+        if (isUnknown || participants.stillTouches().isEmpty())
         {
             // stillTouches removes only shard redundant participants, so we know any consensus decision
             // we might participate for e.g. a pre-bootstrap range is also something we cannot usefully answer
@@ -318,9 +323,10 @@ public class Await extends AbstractRequest<Participants<?>, Void> implements Req
         else if (callbackId >= 0)
         {
             RemoteListeners.Registration asyncRegistration = this.asyncRegistration;
-            AwaitOk reply = unavailable ? AwaitOk.Unavailable : asyncRegistration == null || 0 == asyncRegistration.done() ? AwaitOk.Ready : AwaitOk.NotReady;
+            int[] waitingOn = unavailable || asyncRegistration == null ? NO_STORES : asyncRegistration.done();
             trySuccess();
-            reply(reply, null);
+            reply(unavailable ? AwaitOk.Unavailable : waitingOn.length == 0 ? AwaitOk.Ready : AwaitOk.NotReady, null);
+            notifyIfReached(waitingOn);
         }
         else
         {
@@ -336,6 +342,28 @@ public class Await extends AbstractRequest<Participants<?>, Void> implements Req
                 trySuccess();
                 onSynchronousAwaitComplete();
             }
+        }
+    }
+
+    /**
+     * A command store can reach the condition after it was visited, but before all of them were and we have registered
+     */
+    private void notifyIfReached(int[] storeIds)
+    {
+        for (int storeId : storeIds)
+        {
+            CommandStore commandStore = node.commandStores().forId(storeId);
+            if (commandStore == null)
+            {
+                node.remoteListeners().remove(txnId, storeId);
+                continue;
+            }
+
+            commandStore.execute(ExecutionContext.unsequenced(txnId, "Notify Await"), safeStore -> {
+                SafeCommand safeCommand = safeStore.unsafeTryGetNoCleanup(txnId);
+                if (safeCommand != null)
+                    node.remoteListeners().notify(safeStore, safeCommand, null);
+            }, node.agent());
         }
     }
 
