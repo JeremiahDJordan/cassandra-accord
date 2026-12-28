@@ -493,8 +493,11 @@ public class DefaultProgressLog implements ProgressLog, Consumer<SafeCommandStor
     public void remoteCallback(SafeCommandStore safeStore, SafeCommand safeCommand, SaveStatus remoteStatus, int callbackId, Node.Id from)
     {
         TxnState state = get(safeCommand.txnId());
-        if (state != null)
-            state.asynchronousAwaitCallback(this, safeStore, remoteStatus, from, callbackId);
+        if (state == null)
+            return;
+
+        if (callbackId == HomeState.AWAITING_EXECUTION_CALLBACKID) state.awaitReadyToExecute(this, safeCommand);
+        else state.asynchronousAwaitCallback(this, safeStore, remoteStatus, from, callbackId);
     }
 
     @Override

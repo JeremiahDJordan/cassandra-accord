@@ -123,7 +123,7 @@ abstract class WaitingState extends HomeState
         Invariants.require(HOME_SATISFIES_SHIFT == QUERYING_SHIFT + Long.bitCount(QUERYING_MASK));
         Invariants.require(QUERY_SHARDS_NOT_HOME_SHIFT == HOME_SATISFIES_SHIFT + Long.bitCount(HOME_SATISFIES_MASK));
         Invariants.require(AWAIT_STARTED_SHIFT == 1 + QUERY_SHARDS_NOT_HOME_SHIFT);
-        Invariants.require(WAITING_STATE_END_SHIFT <= BaseTxnState.BASE_STATE_START_SHIFT);
+        Invariants.require(WAITING_STATE_END_SHIFT <= HomeState.RUNS_EARLY_SHIFT);
     }
 
     // when awaiting shards we register callbacks numbered by the keys we're processing;
