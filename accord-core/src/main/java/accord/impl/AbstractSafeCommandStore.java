@@ -50,6 +50,7 @@ extends SafeCommandStore
 {
     protected final ExecutionContext context;
     private FieldUpdates fieldUpdates;
+    private RedundantBefore addedRedundantBefore = RedundantBefore.EMPTY;
 
     protected AbstractSafeCommandStore(ExecutionContext context)
     {
@@ -211,8 +212,8 @@ extends SafeCommandStore
     // TODO (expected): cleanup the integration hooks here; they're a bit byzantine. Also clearly document behaviour.
     public void postExecute()
     {
-        commandStore().unsafeProgressLog().maybeNotify();
         flushFieldUpdates();
+        reportFailure(commandStore().unsafeProgressLog()::maybeNotify);
     }
 
     protected void persistFieldUpdates()
@@ -241,6 +242,22 @@ extends SafeCommandStore
             super.setPermanentlyUnsafeToRead(fieldUpdates.newPermanentlyUnsafeToRead);
 
         fieldUpdates = null;
+
+        RedundantBefore added = addedRedundantBefore;
+        if (added != RedundantBefore.EMPTY)
+        {
+            addedRedundantBefore = RedundantBefore.EMPTY;
+            reportFailure(() -> upsertedRedundantBefore(added));
+        }
+    }
+
+    /**
+     * Our changes are saved by now, so what follows from them can't fail the task any more
+     */
+    private void reportFailure(Runnable run)
+    {
+        try { run.run(); }
+        catch (Throwable t) { agent().onException(t); }
     }
 
     /**
@@ -250,11 +267,9 @@ extends SafeCommandStore
     @Override
     public final void upsertRedundantBefore(RedundantBefore addRedundantBefore)
     {
-        // TODO (required): this is potentially unsafe: if the update is not persisted for some reason (due to some later exception)
-        //   we can continue with a stale redundantBefore
         // TODO (expected): fix RedundantBefore sorting issue and switch to upsert mode
         ensureFieldUpdates().newRedundantBefore = RedundantBefore.merge(redundantBefore(), addRedundantBefore);
-        unsafeUpsertRedundantBefore(addRedundantBefore);
+        addedRedundantBefore = RedundantBefore.merge(addedRedundantBefore, addRedundantBefore);
     }
 
     @Override

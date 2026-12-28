@@ -554,7 +554,7 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
         // TODO (desired): narrow ranges to those that are owned
         if (prevStatus.compareTo(SaveStatus.Applied) < 0)
         {
-            String alreadyApplied = redundantBefore.foldl(ranges, (b, m) -> {
+            String alreadyApplied = safeStore.redundantBefore().foldl(ranges, (b, m) -> {
                 if (b.maxBound(LOCALLY_APPLIED).compareTo(txnIdWithFlags) > 0 && b.maxBound(UNREADY).compareTo(txnIdWithFlags) <= 0 && !b.isLocallyRetired())
                     return m + (m.isEmpty() ? "" : ", ") + b.range + ": " + b;
                 return m;
@@ -567,11 +567,13 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
         safeStore.upsertRedundantBefore(addNow);
         RedundantBefore addOnDataStoreDurable = RedundantBefore.create(ranges, txnIdWithFlags, LOCALLY_DURABLE_TO_DATA_STORE_ONLY);
         RedundantBefore addOnCommandStoreDurable = RedundantBefore.create(ranges, txnIdWithFlags, LOCALLY_DURABLE_TO_COMMAND_STORE_ONLY);
-        dataStore.ensureDurable(this, ranges, addOnDataStoreDurable, 0);
-        ensureDurable(ranges, addOnCommandStoreDurable);
         Ranges unavailable = unavailable(txnId, txnIdWithFlags, ranges, safeStore.ranges(), safeStore.safeToReadAt());
-        SortedArrayList<Node.Id> onlySelf = SortedArrayList.ofSorted(node.id());
-        node.durability().report(new DurabilityResult(txnId, ranges.without(unavailable), new DurabilityLevel(Self, NoRemote, UnknownReadable, onlySelf), onlySelf, SortedArrayList.empty(), null));
+        safeStore.afterSuccess(() -> {
+            dataStore.ensureDurable(this, ranges, addOnDataStoreDurable, 0);
+            ensureDurable(ranges, addOnCommandStoreDurable);
+            SortedArrayList<Node.Id> onlySelf = SortedArrayList.ofSorted(node.id());
+            node.durability().report(new DurabilityResult(txnId, ranges.without(unavailable), new DurabilityLevel(Self, NoRemote, UnknownReadable, onlySelf), onlySelf, SortedArrayList.empty(), null));
+        });
     }
 
     /**
@@ -747,6 +749,11 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
 
     // may be invoked by any thread without holding the command store lock
     AsyncResult<Void> readyToCoordinate(Ranges ranges, long epoch)
+    {
+        return readyToCoordinate(redundantBefore, ranges, epoch);
+    }
+
+    AsyncResult<Void> readyToCoordinate(RedundantBefore redundantBefore, Ranges ranges, long epoch)
     {
         TxnId min = TxnId.max(TxnId.minForEpoch(epoch), redundantBefore.max(ranges, b -> b == null ? TxnId.NONE : b.maxBound(UNREADY)));
         if (ranges.isEmpty() || redundantBefore.min(ranges, Bounds::locallyWitnessedBefore).compareTo(min) >= 0)
@@ -1006,7 +1013,7 @@ public abstract class CommandStore implements AbstractAsyncExecutor, ExclusiveAs
         Invariants.require(syncId.is(VisibilitySyncPoint));
         RedundantBefore addRedundantBefore = RedundantBefore.create(ranges, syncId, LOCALLY_WITNESSED_ONLY);
         safeStore.upsertRedundantBefore(addRedundantBefore);
-        markVisibleInternal(safeStore, syncId, ranges, syncId);
+        safeStore.afterSuccess(() -> markVisibleInternal(safeStore, syncId, ranges, syncId));
     }
 
     private void markVisibleInternal(SafeCommandStore safeStore, TxnId achieved, Ranges ranges, Object describe)

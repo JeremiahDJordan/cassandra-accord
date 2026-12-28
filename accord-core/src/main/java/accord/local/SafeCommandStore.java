@@ -35,6 +35,7 @@ import accord.api.LocalListeners;
 import accord.api.ProgressLog;
 import accord.api.ProtocolModifiers;
 import accord.api.RoutingKey;
+import accord.api.VisibleForImplementation;
 import accord.local.CommandStores.RangesForEpoch;
 import accord.local.CommandStores.RangesForEpochSupplier;
 import accord.local.ExecutionContext.Empty;
@@ -97,6 +98,8 @@ import static accord.utils.Invariants.illegalState;
 public abstract class SafeCommandStore implements RangesForEpochSupplier, RedundantBeforeSupplier, CommandSummaries
 {
     private static final Logger logger = LoggerFactory.getLogger(SafeCommandStore.class);
+
+    private @Nullable Runnable afterSuccess;
 
     private static final int MAX_REENTRANCY = 50;
     private int reentrancyCounter;
@@ -717,7 +720,32 @@ public abstract class SafeCommandStore implements RangesForEpochSupplier, Redund
      * Methods that implementors can use to capture changes to auxiliary collections:
      */
 
+    /**
+     * Others only see the new bounds once this task has succeeded, as it otherwise discards what it did to the commands behind them
+     */
     public abstract void upsertRedundantBefore(RedundantBefore addRedundantBefore);
+
+    /**
+     * Run something once this task has succeeded and its changes are saved, such as to report them. It never runs if the task fails.
+     */
+    public final void afterSuccess(Runnable run)
+    {
+        Runnable prev = afterSuccess;
+        afterSuccess = prev == null ? run : () -> {
+            try { prev.run(); }
+            finally { run.run(); }
+        };
+    }
+
+    /**
+     * For the implementation to run after {@link #upsertRedundantBefore} has taken effect
+     */
+    @VisibleForImplementation
+    public final @Nullable Runnable afterSuccess()
+    {
+        return afterSuccess;
+    }
+
     public void reportDurable(RedundantBefore addRedundantBefore, int flags)
     {
         upsertRedundantBefore(addRedundantBefore);
@@ -731,7 +759,12 @@ public abstract class SafeCommandStore implements RangesForEpochSupplier, Redund
     protected void unsafeUpsertRedundantBefore(RedundantBefore addRedundantBefore)
     {
         commandStore().unsafeUpsertRedundantBefore(addRedundantBefore);
-        commandStore().upsertedRedundantBefore(this, addRedundantBefore);
+        upsertedRedundantBefore(addRedundantBefore);
+    }
+
+    protected final void upsertedRedundantBefore(RedundantBefore added)
+    {
+        commandStore().upsertedRedundantBefore(this, added);
     }
 
     public void setBootstrapBeganAt(NavigableMap<TxnId, Ranges> newBootstrapBeganAt)
