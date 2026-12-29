@@ -576,7 +576,9 @@ public class Accept extends RouteRequest.WithUnsynced<ReplyList<Accept.AcceptRep
                 case Truncated:
                     // TODO (required): consider more fully how to safely handle (and add dedicated testing of)
                     //    all the various combinations of states we might encounter when some shard or replica of a shard has truncated
-                    if (safeCommand.current().saveStatus() != SaveStatus.Vestigial)
+                    // the coordinator of the transaction proposes this with Ballot.ZERO, and must not count a replica that has forgotten
+                    // whether it has promised or accepted something else since
+                    if (safeCommand.current().saveStatus() != SaveStatus.Vestigial || ballot.equals(Ballot.ZERO))
                         return AcceptReply.redundant(outcome, ballot, safeCommand.current());
                 case Retired:
                 case Success:
