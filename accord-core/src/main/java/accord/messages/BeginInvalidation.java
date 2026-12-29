@@ -91,9 +91,11 @@ public class BeginInvalidation extends ParticipantsRequest<Participants<?>, Begi
         //  with some shard that doesn't actually own the command (but participates in the invalidation) and incorrectly determine it's unsafe to invalidate
         //  because the decision may have been erased.
         // TODO (required): move to KnownMap so we can simply check if any key we consulted is undecided.
-        if (saveStatus == SaveStatus.Vestigial)
+        boolean isVestigial = saveStatus == SaveStatus.Vestigial;
+        if (isVestigial)
             saveStatus = SaveStatus.NotDefined;
-        boolean acceptedFastPath = BeginRecovery.acceptsFastPath(txnId, participants, saveStatus, command.executeAt());
+        // we may have accepted the fast path before we have forgotten the transaction
+        boolean acceptedFastPath = isVestigial || BeginRecovery.acceptsFastPath(txnId, participants, saveStatus, command.executeAt());
         return new InvalidateReply(supersededBy, command.acceptedOrCommitted(), saveStatus.report(), acceptedFastPath, command.route(), command.homeKey(), truncated);
     }
 
