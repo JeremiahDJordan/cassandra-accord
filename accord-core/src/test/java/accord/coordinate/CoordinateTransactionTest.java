@@ -874,7 +874,8 @@ public class CoordinateTransactionTest
             assertThrows(ExecutionException.class, () -> getUninterruptibly(invalidation, 30, TimeUnit.SECONDS));
 
             cluster.networkFilter.clear();
-            getUninterruptibly(recover(cluster.get(5), txnId, txn), 30, TimeUnit.SECONDS);
+            // the recovery of another node can preempt it
+            spinUntilSuccess(() -> getUninterruptibly(recover(cluster.get(5), txnId, txn), 30, TimeUnit.SECONDS), 30);
             for (int id : new int[]{ 5, 6, 7 })
                 spinUntilSuccess(() -> assertEquals(Status.Applied, status(cluster.get(id), keys(110), txnId)), 10);
         }
