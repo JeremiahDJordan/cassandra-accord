@@ -657,6 +657,20 @@ public class CoordinateTransactionTest
         }
     }
 
+    @Test
+    void transactionThatIsTooOldIsNotInvalidatedWithoutQuorum() throws Throwable
+    {
+        try (MockCluster cluster = MockCluster.builder().agent(RejectingAgent::new).build())
+        {
+            Node node = cluster.get(1);
+            Txn txn = writeTxn(keys(10));
+            cluster.networkFilter.addFilter(anyId(), isId(ids(2, 3)), isMessageType(Accept.NotAccept.class));
+            Rejected rejected = coordinateRejected(node, node.nextTxnId(txn), txn);
+            assertTrue(rejected.isOverloaded());
+            assertFalse(rejected.isInvalidated());
+        }
+    }
+
     private static class RejectingAgent extends TestAgent
     {
         RejectingAgent(TimeService time)

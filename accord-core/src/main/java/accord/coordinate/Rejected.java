@@ -74,7 +74,8 @@ public class Rejected extends Invalidated
 
     /**
      * True if the replicas asked for the rejection because too many earlier transactions had not applied (see {@link Agent#softReject}),
-     * or because they got the transaction too late (see {@link Agent#rejectPreAccept})
+     * or because they got the transaction too late (see {@link Agent#rejectPreAccept}). Unless it {@link #isInvalidated()}, a recovery
+     * can still execute the transaction
      */
     public boolean isOverloaded()
     {
