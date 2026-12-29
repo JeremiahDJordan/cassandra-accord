@@ -123,7 +123,7 @@ abstract class WaitingState extends HomeState
         Invariants.require(HOME_SATISFIES_SHIFT == QUERYING_SHIFT + Long.bitCount(QUERYING_MASK));
         Invariants.require(QUERY_SHARDS_NOT_HOME_SHIFT == HOME_SATISFIES_SHIFT + Long.bitCount(HOME_SATISFIES_MASK));
         Invariants.require(AWAIT_STARTED_SHIFT == 1 + QUERY_SHARDS_NOT_HOME_SHIFT);
-        Invariants.require(WAITING_STATE_END_SHIFT <= BaseTxnState.BASE_STATE_START_SHIFT);
+        Invariants.require(WAITING_STATE_END_SHIFT <= HomeState.RUNS_EARLY_SHIFT);
     }
 
     // when awaiting shards we register callbacks numbered by the keys we're processing;
@@ -635,7 +635,7 @@ abstract class WaitingState extends HomeState
                 default: throw new UnhandledEnum(kind);
 
                 case AwaitHome:
-                    if (ready.contains(route.homeKey()))
+                    if (ready.contains(route.homeKey()) || state.homeSatisfies().compareTo(querying) >= 0)
                     {
                         if (tracing != null)
                             tracing.trace(owner.commandStore, "Callback success. Home key ready.");
@@ -819,6 +819,10 @@ abstract class WaitingState extends HomeState
             if (newHomeStatus.compareTo(currentHomeStatus) > 0)
                 setHomeSatisfies(newHomeStatus);
 
+            // a run that is already pending will use what we have recorded
+            if (owner.hasPending(Waiting, txnId))
+                return;
+
             if (waitingProgress() != Awaiting)
             {
                 if (tracing != null)
@@ -896,7 +900,7 @@ abstract class WaitingState extends HomeState
             bitSet &= ~updateBitSet;
             setAwaitBitSet(bitSet, roundSize);
 
-            if (bitSet == 0)
+            if (bitSet == 0 && !owner.hasPending(Waiting, txnId))
             {
                 if (tracing != null)
                     tracing.trace(owner.commandStore, "Blocked until %s. Received async callback %d for waiting keys. Round complete.", querying, callbackId);

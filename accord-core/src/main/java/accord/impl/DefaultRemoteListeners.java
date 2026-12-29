@@ -347,6 +347,20 @@ public class DefaultRemoteListeners implements RemoteListeners
             return this;
         }
 
+        synchronized Listeners remove(int storeId)
+        {
+            int count = start;
+            for (int i = start ; i < end ; ++i)
+            {
+                statusListeners[i].removeWaitingOn(storeId);
+                if (statusListeners[i].waitingOnCount > 0)
+                    statusListeners[count++] = statusListeners[i];
+            }
+            Arrays.fill(statusListeners, count, end, null);
+            end = count;
+            return start == end ? null : this;
+        }
+
         synchronized Listeners notify(NotifySink notifySink, SafeCommandStore safeStore, SafeCommand safeCommand, @Nullable Command prev)
         {
             int storeId = safeStore.commandStore().id();
@@ -433,18 +447,19 @@ public class DefaultRemoteListeners implements RemoteListeners
         }
 
         @Override
-        public synchronized int done()
+        public synchronized int[] done()
         {
             if (count == 0)
-                return 0;
+                return new int[0];
 
             trim();
             if (waitingOn.length > 4 && count < waitingOn.length / 2)
                 waitingOn = Arrays.copyOf(waitingOn, count);
 
+            int[] result = Arrays.copyOf(waitingOn, count);
             StatusListeners listener = new StatusListeners(awaitSaveStatus, awaitDurability, waitingOn, count, listeningNodeId.id, callbackId);
             listeners.merge(txnId, new Listeners(listener), Listeners::merge);
-            return count;
+            return result;
         }
     }
 
@@ -483,6 +498,12 @@ public class DefaultRemoteListeners implements RemoteListeners
         }
     }
 
+    @Override
+    public void remove(TxnId txnId, int storeId)
+    {
+        listeners.computeIfPresent(txnId, (ignore, entry) -> entry.remove(storeId));
+    }
+
     public void clear()
     {
         listeners.clear();
@@ -495,7 +516,7 @@ public class DefaultRemoteListeners implements RemoteListeners
 
     private static int listenerCallbackId(long encodedListener)
     {
-        return (int) (encodedListener & 0x3fffffff);
+        return (int) (encodedListener & 0x7fffffff);
     }
 
     @VisibleForTesting
