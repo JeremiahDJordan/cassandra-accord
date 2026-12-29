@@ -838,6 +838,7 @@ public abstract class CommandStores implements AsyncExecutorFactory
     final Journal journal;
     volatile Snapshot current;
     boolean shuttingDown;
+    long removedBefore;
     int nextId;
 
     private CommandStores(StoreSupplier supplier, ShardDistributor shardDistributor, Journal journal)
@@ -1261,6 +1262,8 @@ public abstract class CommandStores implements AsyncExecutorFactory
 
     public synchronized void removeCommandStoresBefore(long beforeEpoch)
     {
+        // epochs can be reported as retired in any order
+        beforeEpoch = removedBefore = Math.max(removedBefore, beforeEpoch);
         List<ShardHolder> keep = new ArrayList<>(current.shards.length);
         for (ShardHolder shard : current)
         {
@@ -1275,7 +1278,9 @@ public abstract class CommandStores implements AsyncExecutorFactory
         {
             Snapshot snapshot = new Snapshot(keep.toArray(new ShardHolder[0]), current().local, current.global, current.previouslyOwned);
             journal.saveTopology(snapshot.asTopologyUpdate(), null);
-            current = snapshot;
+            // the shutdown waits for all stores, so they are only gone after the restart
+            if (!shuttingDown)
+                current = snapshot;
         }
     }
 
