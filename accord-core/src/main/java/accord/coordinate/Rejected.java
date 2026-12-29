@@ -31,6 +31,7 @@ import accord.utils.Invariants;
 public class Rejected extends Invalidated
 {
     private final boolean isOverloaded;
+    private volatile boolean isInvalidated;
 
     public static Rejected rejected(Agent agent, TxnId txnId, @Nullable RoutingKey homeKey)
     {
@@ -54,10 +55,26 @@ public class Rejected extends Invalidated
     {
         super(txnId, homeKey, cause);
         this.isOverloaded = cause.isOverloaded;
+        this.isInvalidated = cause.isInvalidated;
+    }
+
+    void setInvalidated()
+    {
+        isInvalidated = true;
     }
 
     /**
-     * True if the replicas asked for the rejection because too many earlier transactions had not applied (see {@link Agent#softReject})
+     * Whether a quorum has accepted the invalidation. The transaction can't take effect any more then, and can be
+     * coordinated again with a new id
+     */
+    public boolean isInvalidated()
+    {
+        return isInvalidated;
+    }
+
+    /**
+     * True if the replicas asked for the rejection because too many earlier transactions had not applied (see {@link Agent#softReject}),
+     * or because they got the transaction too late (see {@link Agent#rejectPreAccept})
      */
     public boolean isOverloaded()
     {
