@@ -127,6 +127,33 @@ public class TopologyManagerTest
     }
 
     @Test
+    void regainingUntilLaterEpochIsRetired()
+    {
+        Range range = range(100, 200);
+        // keeps the epochs from being truncated
+        Shard open = shard(range(0, 100), idList(1, 2, 3), idSet(1, 2, 3));
+        TopologyManager tm = createTopologyManager();
+        tm.reportTopology(topology(1, open, shard(range, idList(1, 2, 3), idSet(1, 2, 3))));
+        tm.reportTopology(topology(2, open, shard(range, idList(1, 2, 4), idSet(1, 2, 4))));
+        tm.reportTopology(topology(3, open, shard(range, idList(1, 2, 4), idSet(1, 2, 4))));
+        Topology next = topology(4, open, shard(range, idList(1, 2, 3), idSet(1, 2, 3)));
+
+        assertRegaining(tm, next, range);
+        tm.onEpochRetired(Ranges.of(range), 1);
+        assertRegaining(tm, next, range);
+        tm.onEpochRetired(Ranges.of(range), 2);
+        Assertions.assertNull(tm.computeRegaining(tm.current(), next));
+    }
+
+    private static void assertRegaining(TopologyManager tm, Topology next, Range range)
+    {
+        TopologyManager.RegainingEpochRange regaining = tm.computeRegaining(tm.current(), next);
+        Assertions.assertNotNull(regaining);
+        Assertions.assertEquals(1, regaining.epoch());
+        Assertions.assertEquals(Ranges.of(range), regaining.ranges());
+    }
+
+    @Test
     void fastPathReconfiguration()
     {
         Range range = range(100, 200);

@@ -344,7 +344,7 @@ public class TopologyManager
             Ranges addingForNode = entry.getValue();
             for (ActiveEpoch e : active)
             {
-                addingForNode = addingForNode.without(e.removedRanges).without(e.retired());
+                addingForNode = addingForNode.without(e.removedRanges);
                 if (addingForNode.isEmpty())
                     break;
 
@@ -356,7 +356,8 @@ public class TopologyManager
                     ranges = ranges.union(MERGE_ADJACENT, regainingForNode);
                     addingForNode = addingForNode.without(regainingForNode);
                 }
-                addingForNode = addingForNode.without(e.addedRanges);
+                // requests include the last epoch that is retired, so only the epochs before it no longer matter
+                addingForNode = addingForNode.without(e.addedRanges).without(e.retired());
             }
         }
 
