@@ -311,7 +311,9 @@ abstract class Propose<R> extends AbstractCoordination<FullRoute<?>, R, AcceptRe
         {
             if (!reply.isOk())
             {
-                finishOnFailure(Preempted.preempted(node.agent(), txnId, null));
+                // the coordinator's own proposal holds if a quorum accepts it, and this replica may only have forgotten the transaction
+                if (!ballot.equals(Ballot.ZERO) || tracker.recordFailure(from) == Failed)
+                    finishOnFailure(Preempted.preempted(node.agent(), txnId, null));
                 return;
             }
 
