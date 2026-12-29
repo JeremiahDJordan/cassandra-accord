@@ -30,6 +30,7 @@ import accord.local.DepsCalculator.AbstractDepsReply;
 import accord.local.DepsCalculator.DepsReplyCalculator;
 import accord.local.LoadKeys;
 import accord.local.FindKeys;
+import accord.local.LogFaultException;
 import accord.local.Node.Id;
 import accord.local.SafeCommand;
 import accord.local.SafeCommandStore;
@@ -582,10 +583,11 @@ public class Accept extends RouteRequest.WithUnsynced<ReplyList<Accept.AcceptRep
                 case Truncated:
                     // TODO (required): consider more fully how to safely handle (and add dedicated testing of)
                     //    all the various combinations of states we might encounter when some shard or replica of a shard has truncated
-                    // the coordinator of the transaction proposes this with Ballot.ZERO, and must not count a replica that has forgotten
-                    // whether it has promised or accepted something else since
-                    if (safeCommand.current().saveStatus() != SaveStatus.Vestigial || ballot.equals(Ballot.ZERO))
-                        return AcceptReply.redundant(outcome, ballot, safeCommand.current());
+                    // a replica that has forgotten the transaction can't vote, as it may have promised or accepted something else since.
+                    // With a ballot above zero, any answer but a failure would count as a vote or end the proposal
+                    if (safeCommand.current().saveStatus() == SaveStatus.Vestigial && !ballot.equals(Ballot.ZERO))
+                        throw new LogFaultException(txnId + " is vestigial");
+                    return AcceptReply.redundant(outcome, ballot, safeCommand.current());
                 case Retired:
                 case Success:
                     return AcceptReply.SUCCESS;
