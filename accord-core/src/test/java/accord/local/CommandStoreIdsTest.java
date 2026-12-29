@@ -96,6 +96,17 @@ public class CommandStoreIdsTest
         }
     }
 
+    @Test
+    public void storesAreNotDeletedDuringShutdown()
+    {
+        Node node = start(topology(1, shard(LOST, idList(1, 2))));
+        node.commandStores().updateTopology(node, topology(2, shard(LOST, idList(2, 3))));
+        int[] ids = node.commandStores().ids();
+        stop(node);
+        node.commandStores().removeCommandStoresBefore(2);
+        assertArrayEquals(ids, node.commandStores().ids());
+    }
+
     private void assertNewIdsAfterRestart(Topology owned, Topology lost, int remaining, Topology regained)
     {
         Node node = start(owned);

@@ -1362,6 +1362,10 @@ public abstract class CommandStores implements AsyncExecutorFactory
 
     public synchronized void removeCommandStoresBefore(long beforeEpoch)
     {
+        // the shutdown waits for all stores. They can still be removed after the restart
+        if (shuttingDown)
+            return;
+
         List<ShardHolder> keep = new ArrayList<>(current.shards.length);
         for (ShardHolder shard : current)
         {
