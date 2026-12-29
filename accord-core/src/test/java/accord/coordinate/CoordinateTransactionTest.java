@@ -396,6 +396,57 @@ public class CoordinateTransactionTest
         }
     }
 
+    /**
+     * Node 4 coordinates the transaction and node 1 invalidates it. Node 3 has just gained the range, and votes for the
+     * invalidation. It forgets the transaction before it gets the proposal of node 4.
+     */
+    @Test
+    void replicaThatHasForgottenTransactionDoesNotAcceptInvalidatedTransaction() throws Throwable
+    {
+        Topology topology = topology(1, shard(range(0, 100), idList(1, 2, 3)), shard(range(100, 200), idList(5, 6, 7)), shard(range(200, 300), idList(4, 5, 6)));
+        try (MockCluster cluster = MockCluster.builder().nodes(7).topology(topology).agent(NeverSlowAgent::new).build())
+        {
+            Node node = cluster.get(4);
+            Keys key = keys(10);
+            Txn txn = writeTxn(keys(10, 110));
+            TxnId txnId = node.nextTxnId(txn);
+            Ranges ranges = ranges(range(0, 100));
+            TxnId syncId = node.nextTxnIdWithDefaultFlags(ranges, ExclusiveSyncPoint, Range);
+
+            // it gets a later time than its id, so it has to be accepted
+            getUninterruptibly(cluster.get(1).coordinate(writeTxn(key)), 30, TimeUnit.SECONDS);
+
+            CountDownLatch release = new CountDownLatch(1);
+            cluster.networkFilter.addFilter(isId(ids(4, 4)), isId(ids(1, 1)), message -> message instanceof Accept);
+            cluster.networkFilter.addFilter(isId(ids(4, 4)), isId(ids(3, 3)), message -> {
+                if (message instanceof Accept)
+                    Uninterruptibles.awaitUninterruptibly(release, 30, TimeUnit.SECONDS);
+                return false;
+            });
+            AsyncResult<?> coordination = CoordinateTransaction.coordinate(node, txnId, txn).beginAsResult();
+            spinUntilSuccess(() -> assertEquals(Status.AcceptedSlow, status(cluster.get(2), key, txnId)), 10);
+
+            // only nodes 1 and 2 get the decision
+            cluster.networkFilter.addFilter(isId(ids(1, 1)), isId(ids(2, 2)), message -> message instanceof BeginInvalidation || message instanceof Accept.NotAccept);
+            cluster.networkFilter.addFilter(isId(ids(1, 1)), id -> id.id >= 3, message -> message instanceof Commit.Invalidate);
+            AsyncResult.Settable<Outcome> invalidation = AsyncResults.settable();
+            Invalidate.invalidate(cluster.get(1), txnId, key.toParticipants(), invalidation.settingCallback());
+            assertEquals(ProgressToken.INVALIDATED, getUninterruptibly(invalidation, 30, TimeUnit.SECONDS));
+            spinUntilSuccess(() -> assertEquals(Status.Invalidated, status(cluster.get(2), key, txnId)), 10);
+
+            forget(cluster.get(3), key, ranges, syncId);
+            release.countDown();
+            assertThrows(ExecutionException.class, () -> getUninterruptibly(coordination, 30, TimeUnit.SECONDS));
+
+            cluster.networkFilter.clear();
+            AsyncResult.Settable<Outcome> other = AsyncResults.settable();
+            Invalidate.invalidate(cluster.get(5), txnId, key.toParticipants(), other.settingCallback());
+            getUninterruptibly(other, 30, TimeUnit.SECONDS);
+            for (int id : new int[]{ 5, 6, 7 })
+                spinUntilSuccess(() -> assertEquals(Status.Invalidated, status(cluster.get(id), keys(110), txnId)), 10);
+        }
+    }
+
     // so that no node recovers the transaction by itself
     private static class NeverSlowAgent extends TestAgent
     {
