@@ -102,6 +102,7 @@ public class ExecuteSyncPoint extends AbstractCoordination<Route<Range>, Durabil
     final SortedListSet<Node.Id> including;
     final SortedListSet<Node.Id> readable;
     final SortedListSet<Node.Id> slow;
+    final SortedListSet<Node.Id> unanswered;
     long retryInFutureEpoch;
 
     protected ExecuteSyncPoint(Node node, ExclusiveAsyncExecutor executor, Topologies topologies, PartialSyncPoint syncPoint, int attempt, DurabilityResults callback)
@@ -119,6 +120,7 @@ public class ExecuteSyncPoint extends AbstractCoordination<Route<Range>, Durabil
         this.including = SortedListSet.noneOf(tracker.nodes());
         this.readable = SortedListSet.noneOf(tracker.nodes());
         this.slow = SortedListSet.noneOf(tracker.nodes());
+        this.unanswered = SortedListSet.noneOf(tracker.nodes());
         this.results = callback;
     }
 
@@ -206,6 +208,7 @@ public class ExecuteSyncPoint extends AbstractCoordination<Route<Range>, Durabil
     public void onFailureInternal(Node.Id from, int fromIndex, Throwable failure)
     {
         slow.remove(from);
+        unanswered.addIndex(fromIndex);
         recordFailure(failure);
         update(tracker.recordFailure(from));
     }
@@ -304,6 +307,7 @@ public class ExecuteSyncPoint extends AbstractCoordination<Route<Range>, Durabil
                                                     tracker.results(node.id(), knownToSelf, inflightCount() > slow.size(), readable),
                                                     including,
                                                     readable,
+                                                    unanswered.toSortedArrayList(Node.Id[]::new),
                                                     failure()
         );
         if (partialResult == null)

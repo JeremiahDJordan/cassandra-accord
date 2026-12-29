@@ -24,6 +24,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -56,6 +58,7 @@ import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.topology.Shard;
 import accord.topology.Topology;
+import accord.utils.DefaultRandom;
 import accord.utils.QueueScheduler;
 import accord.utils.RandomSource;
 import accord.utils.RandomTestRunner;
@@ -66,7 +69,11 @@ import accord.utils.async.AsyncResults;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 
+import static accord.Utils.id;
+import static accord.Utils.idList;
 import static accord.Utils.ids;
+import static accord.Utils.shard;
+import static accord.Utils.topology;
 import static accord.burn.BurnTestBase.HASH_RANGE_END;
 import static accord.burn.BurnTestBase.HASH_RANGE_START;
 import static accord.impl.PrefixedIntHashKey.ranges;
@@ -233,7 +240,7 @@ public class DurabilityQueueTest
                         }
                     }
 
-                    if (includingQuorum != null) quorum = new DurabilityResult(syncPoint, result(includingQuorum, topology), SortedArrayList.empty(), SortedArrayList.empty(), null);
+                    if (includingQuorum != null) quorum = new DurabilityResult(syncPoint, result(includingQuorum, topology), SortedArrayList.empty(), SortedArrayList.empty(), SortedArrayList.empty(), null);
                     else quorum = null;
                 }
 
@@ -249,7 +256,7 @@ public class DurabilityQueueTest
                         ((AsyncResults.SettableResult<DurabilityResult>)results.onQuorumOrDone()).trySuccess(quorum);
                     }, quorumLatencyMillis, TimeUnit.MILLISECONDS);
                 }
-                DurabilityResult result = new DurabilityResult(syncPoint, result(including, topology), SortedArrayList.empty(), SortedArrayList.empty(), null);
+                DurabilityResult result = new DurabilityResult(syncPoint, result(including, topology), SortedArrayList.empty(), SortedArrayList.empty(), SortedArrayList.empty(), null);
                 scheduler.once(() -> {
 
                     Ranges newQuorum = Ranges.EMPTY;
@@ -444,6 +451,68 @@ public class DurabilityQueueTest
         RandomTestRunner.test().withSeed(0).check(DurabilityQueueTest::test);
         for (int i = 0 ; i < 100 ; ++i)
             RandomTestRunner.test().check(DurabilityQueueTest::test);
+    }
+
+    @Test
+    public void restartIfMissingReplicaHasLostRanges()
+    {
+        Range first = PrefixedIntHashKey.range(0, 0, 50), second = PrefixedIntHashKey.range(0, 50, 100);
+        SortedArrayList<Node.Id> all = idList(1, 2, 3, 4), others = idList(1, 2, 3);
+        Topology lost = topology(2, shard(first, others), shard(second, others));
+        ReducingRangeMap<DurabilityLevel> missing4 = ReducingRangeMap.create(Ranges.of(first, second), level(idList(4)));
+        Assertions.assertTrue(restarts(lost, idList(), missing4));
+        Assertions.assertFalse(restarts(topology(1, shard(first, others), shard(second, others)), idList(), missing4));
+        // it can still answer
+        Assertions.assertFalse(restarts(lost, idList(4), missing4));
+        // it doesn't matter if it is hard removed, but then nobody else is missing
+        Assertions.assertFalse(restarts(new Topology(2, idList(), idList(4), idList(), shard(first, others), shard(second, others)), idList(), missing4));
+        // it still owns a part, or nobody owns it any more
+        Assertions.assertFalse(restarts(topology(2, shard(first, others), shard(second, all)), idList(), missing4));
+        Assertions.assertFalse(restarts(topology(2, shard(first, others)), idList(), missing4));
+
+        // replica 4 is missing for one range, and still owns the other one
+        ReducingRangeMap<DurabilityLevel> missingForFirst = ReducingRangeMap.merge(ReducingRangeMap.create(Ranges.of(first), level(idList(4))),
+                                                                                   ReducingRangeMap.create(Ranges.of(second), level(idList())), DurabilityLevel::min);
+        Assertions.assertTrue(restarts(topology(2, shard(first, others), shard(second, all)), idList(), missingForFirst));
+    }
+
+    private static DurabilityLevel level(SortedArrayList<Node.Id> excluding)
+    {
+        return new DurabilityLevel(Self, SyncRemote.QuorumAndWaitedForAll, UnknownReadable, idList(1, 2, 3), excluding, idList());
+    }
+
+    // whether a sync point of epoch 1 with this result is restarted, rather than repeated
+    private static boolean restarts(Topology current, SortedArrayList<Node.Id> unanswered, ReducingRangeMap<DurabilityLevel> achieved)
+    {
+        AtomicInteger executed = new AtomicInteger();
+        AtomicBoolean restarted = new AtomicBoolean();
+        Range range = PrefixedIntHashKey.range(0, 0, 100);
+        FullRangeRoute route = new FullRangeRoute(range.someIntersectingRoutingKey(null), new Range[] { range });
+        TxnId txnId = new TxnId(1, 1, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, id(1));
+        TestAdapter adapter = new TestAdapter(new DefaultRandom(0), current, id(1))
+        {
+            @Override
+            public void retry(DurabilityRequest request, PartialSyncPoint syncPoint)
+            {
+                Assertions.assertEquals(txnId, syncPoint.syncId);
+                restarted.set(true);
+            }
+
+            @Override
+            public ExecuteSyncPoint.DurabilityResults execute(PartialSyncPoint syncPoint, int attempt)
+            {
+                executed.incrementAndGet();
+                ExecuteSyncPoint.DurabilityResults results = new ExecuteSyncPoint.DurabilityResults();
+                scheduler.once(() -> results.accept(new DurabilityResult(syncPoint, achieved, idList(1, 2, 3), idList(1, 2, 3), unanswered, null), null), 1, TimeUnit.MILLISECONDS);
+                return results;
+            }
+        };
+        DurabilityLevel require = new DurabilityLevel(NoLocal, SyncRemote.All, UnknownReadable, null);
+        DurabilityRequest request = new DurabilityRequest("", null, txnId, route.toRanges(), require, 0, Long.MAX_VALUE);
+        new DurabilityQueue(adapter).submit(new SyncPoint(txnId, txnId, route, Deps.NONE), request);
+        while (executed.get() < 2 && !restarted.get())
+            Assertions.assertTrue(adapter.runPending());
+        return restarted.get();
     }
 
     public static void main(String[] args)

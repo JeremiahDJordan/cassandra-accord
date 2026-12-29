@@ -25,6 +25,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.TimeUnit;
@@ -627,10 +628,42 @@ public class DurabilityQueue
                         register(pending);
                     }
 
-                    retry(pending);
+                    if (request != null && success != null && missingHaveLostRanges(pending.syncPoint, success)) restart(pending);
+                    else retry(pending);
                 }
             }
         });
+    }
+
+    /**
+     * Whether all replicas that are missing have applied the sync point, but have lost its ranges before they had bootstrapped
+     * them. Their answer doesn't change, but one to a sync point of the current epoch only depends on what they own in this.
+     */
+    private boolean missingHaveLostRanges(PartialSyncPoint syncPoint, DurabilityResult result)
+    {
+        Topology current = adapter.currentTopology();
+        Ranges remaining = syncPoint.route.toRanges();
+        // for other ranges a new sync point would belong to an earlier epoch again
+        if (current.epoch() <= syncPoint.syncId.epoch() || !current.ranges().containsAll(remaining))
+            return false;
+
+        Ranges lost = result.achieved.foldlWithBounds(remaining, (level, accumulate, start, end) -> {
+            if (level.excluding == null)
+                return accumulate;
+
+            Ranges ranges = remaining.slice(Ranges.of(start.rangeFactory().newRange(start, end)), Minimal);
+            for (Node.Id id : level.excluding)
+            {
+                if ((level.ineligible != null && level.ineligible.contains(id)) || current.hardRemovedIds().contains(id))
+                    continue;
+                // it can still succeed if it only didn't answer
+                if (result.unanswered.contains(id) || current.rangesForNode(id).intersects((AbstractRanges) ranges))
+                    return null;
+                accumulate = accumulate.with(ranges);
+            }
+            return accumulate;
+        }, Ranges.EMPTY, Objects::isNull);
+        return lost != null && !lost.isEmpty();
     }
 
     private void done(Pending done)
