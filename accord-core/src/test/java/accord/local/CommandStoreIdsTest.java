@@ -18,6 +18,8 @@
 
 package accord.local;
 
+import java.util.List;
+
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
@@ -94,6 +96,23 @@ public class CommandStoreIdsTest
         {
             stop(node);
         }
+    }
+
+    @Test
+    public void storesDeletedDuringShutdownAreGoneAfterRestart()
+    {
+        Node node = start(topology(1, shard(KEPT, idList(1, 2)), shard(LOST, idList(1, 2))));
+        node.commandStores().updateTopology(node, topology(2, shard(KEPT, idList(1, 2)), shard(LOST, idList(2, 3))));
+        node.commandStores().updateTopology(node, topology(3, shard(KEPT, idList(2, 3)), shard(LOST, idList(2, 3))));
+        int[] ids = node.commandStores().ids();
+        stop(node);
+        // the epochs can be reported in any order
+        node.commandStores().removeCommandStoresBefore(3);
+        node.commandStores().removeCommandStoresBefore(2);
+        assertArrayEquals(ids, node.commandStores().ids());
+
+        List<? extends Journal.TopologyUpdate> saved = journal.loadTopologies();
+        assertTrue(saved.get(saved.size() - 1).commandStores.isEmpty());
     }
 
     private void assertNewIdsAfterRestart(Topology owned, Topology lost, int remaining, Topology regained)
