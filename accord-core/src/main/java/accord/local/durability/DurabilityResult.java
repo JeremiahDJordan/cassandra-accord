@@ -37,6 +37,7 @@ public class DurabilityResult
     public final DurabilityLevel min;
     public final SortedArrayList<Node.Id> including;
     public final @Nullable SortedArrayList<Node.Id> readable;
+    public final SortedArrayList<Node.Id> unanswered;
     public final Throwable failure;
 
     public DurabilityResult(MinimalSyncPoint syncPoint, DurabilityLevel result, SortedArrayList<Node.Id> including, SortedArrayList<Node.Id> readable, Throwable failure)
@@ -46,15 +47,15 @@ public class DurabilityResult
 
     public DurabilityResult(TxnId syncId, Ranges ranges, DurabilityLevel result, SortedArrayList<Node.Id> including, SortedArrayList<Node.Id> readable, Throwable failure)
     {
-        this(syncId, ranges, ReducingRangeMap.create(ranges, result), including, readable, failure);
+        this(syncId, ranges, ReducingRangeMap.create(ranges, result), including, readable, SortedArrayList.empty(), failure);
     }
 
-    public DurabilityResult(MinimalSyncPoint syncPoint, ReducingRangeMap<DurabilityLevel> achieved, SortedArrayList<Node.Id> including, SortedArrayList<Node.Id> readable, Throwable failure)
+    public DurabilityResult(MinimalSyncPoint syncPoint, ReducingRangeMap<DurabilityLevel> achieved, SortedArrayList<Node.Id> including, SortedArrayList<Node.Id> readable, SortedArrayList<Node.Id> unanswered, Throwable failure)
     {
-        this(syncPoint.syncId, syncPoint.route.toRanges(), achieved, including, readable, failure);
+        this(syncPoint.syncId, syncPoint.route.toRanges(), achieved, including, readable, unanswered, failure);
     }
 
-    public DurabilityResult(TxnId syncId, Ranges ranges, ReducingRangeMap<DurabilityLevel> achieved, SortedArrayList<Node.Id> including, SortedArrayList<Node.Id> readable, Throwable failure)
+    public DurabilityResult(TxnId syncId, Ranges ranges, ReducingRangeMap<DurabilityLevel> achieved, SortedArrayList<Node.Id> including, SortedArrayList<Node.Id> readable, SortedArrayList<Node.Id> unanswered, Throwable failure)
     {
         this.syncId = syncId;
         this.ranges = ranges;
@@ -62,6 +63,7 @@ public class DurabilityResult
         this.min = achieved.foldl(DurabilityLevel::min);
         this.including = including;
         this.readable = readable;
+        this.unanswered = unanswered;
         this.failure = failure;
     }
 
@@ -75,7 +77,7 @@ public class DurabilityResult
         SortedArrayList<Node.Id> readable = SortedArrayList.intersection(this.readable, that.readable);
         return new DurabilityResult(syncId, ranges,
                                     ReducingRangeMap.merge(this.achieved, that.achieved, DurabilityLevel::min),
-                                    including, readable, failure);
+                                    including, readable, unanswered.with(that.unanswered), failure);
     }
 
     public DurabilityResult max(DurabilityResult that)
@@ -86,7 +88,7 @@ public class DurabilityResult
         SortedArrayList<Node.Id> readable = SortedArrayList.union(this.readable, that.readable);
         return new DurabilityResult(syncId, ranges,
                                     ReducingRangeMap.merge(this.achieved, that.achieved, DurabilityLevel::max),
-                                    including, readable, failure);
+                                    including, readable, unanswered.intersecting(that.unanswered), failure);
     }
 
     @Override
