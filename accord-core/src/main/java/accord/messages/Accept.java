@@ -190,6 +190,9 @@ public class Accept extends RouteRequest.WithUnsynced<ReplyList<Accept.AcceptRep
                 boolean calculateDeps = isPartialAccept() && calculateDeps();
                 if (command.saveStatus() == SaveStatus.Vestigial)
                 {
+                    // we can't vote, see NotAccept. A replica that doesn't own it has never voted, and is asked for its dependencies
+                    if (!notOwner)
+                        throw new LogFaultException(txnId + " is vestigial");
                     superseding = null;
                     outcome = Success;
                     calculateDeps = calculateDeps();
