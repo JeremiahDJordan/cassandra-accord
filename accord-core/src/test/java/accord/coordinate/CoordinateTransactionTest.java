@@ -18,34 +18,50 @@
 
 package accord.coordinate;
 
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import accord.api.LocalListeners;
+import accord.api.ProgressLog;
 import accord.api.Result;
 import accord.impl.IntKey;
 import accord.impl.TestAgent;
 import accord.impl.mock.MockCluster;
 import accord.impl.mock.MockStore;
+import accord.local.CommandStores.LatentStoreSelector;
+import accord.local.LogFaultException;
 import accord.local.Node;
 import accord.local.RedundantBefore;
+import accord.local.RedundantStatus.SomeStatus;
 import accord.local.SafeCommand;
 import accord.local.SafeCommandStore;
 import accord.local.TimeService;
 import accord.messages.AbstractRequest;
 import accord.messages.Accept;
+import accord.messages.Apply;
+import accord.messages.BeginInvalidation;
+import accord.messages.BeginRecovery;
+import accord.messages.Commit;
+import accord.messages.MessageType;
 import accord.messages.PreAccept;
+import accord.messages.StableThenRead;
 import accord.primitives.Ballot;
 import accord.primitives.Keys;
 import accord.primitives.ProgressToken;
 import accord.primitives.Ranges;
+import accord.primitives.Status;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.topology.Topology;
+import accord.utils.async.AsyncChain;
 import accord.utils.async.AsyncResult;
 import accord.utils.async.AsyncResults;
 
@@ -57,10 +73,12 @@ import static accord.Utils.idList;
 import static accord.Utils.ids;
 import static accord.Utils.ranges;
 import static accord.Utils.shard;
+import static accord.Utils.spinUntilSuccess;
 import static accord.Utils.topology;
 import static accord.Utils.writeTxn;
 import static accord.impl.IntKey.keys;
 import static accord.impl.IntKey.range;
+import static accord.local.RedundantStatus.SomeStatus.LOCALLY_APPLIED_ONLY;
 import static accord.local.RedundantStatus.SomeStatus.SHARD_APPLIED_ONLY;
 import static accord.local.RedundantStatus.SomeStatus.UNREADY_ONLY;
 import static accord.primitives.Routable.Domain.Key;
@@ -340,15 +358,238 @@ public class CoordinateTransactionTest
             forget(cluster.get(2), keys, ranges, syncId);
             forget(cluster.get(3), keys, ranges, syncId);
             assertFalse(proposeInvalidate(node, Ballot.ZERO, txnId));
-            assertTrue(proposeInvalidate(node, node.uniqueTimestamp(Ballot::fromValues), txnId));
+            assertFalse(proposeInvalidate(node, node.uniqueTimestamp(Ballot::fromValues), txnId));
         }
+    }
+
+    /**
+     * Node 4 invalidates the transaction and node 1 recovers it with a higher ballot. Node 3 has just gained the range, and
+     * forgets the transaction before it gets the proposal of node 4. Node 7 has the other shard, and has missed the recovery.
+     */
+    @Test
+    void replicaThatHasForgottenTransactionDoesNotInvalidateAppliedTransaction() throws Throwable
+    {
+        Topology topology = topology(1, shard(range(0, 100), idList(1, 2, 3)), shard(range(100, 200), idList(5, 6, 7)), shard(range(200, 300), idList(4, 5, 6)));
+        try (MockCluster cluster = MockCluster.builder().nodes(7).topology(topology).agent(NeverSlowAgent::new).build())
+        {
+            Node node = cluster.get(1);
+            Keys key = keys(10);
+            Keys otherKey = keys(110);
+            Txn txn = writeTxn(keys(10, 110));
+            TxnId txnId = node.nextTxnId(txn);
+            Ranges ranges = ranges(range(0, 100));
+            TxnId syncId = node.nextTxnIdWithDefaultFlags(ranges, ExclusiveSyncPoint, Range);
+
+            // it gets a later time than its id, so it has to be accepted
+            getUninterruptibly(node.coordinate(writeTxn(key)), 30, TimeUnit.SECONDS);
+
+            // nodes 1 and 3 have pre-accepted it, and node 1 has accepted it
+            cluster.networkFilter.addFilter(anyId(), isId(ids(2, 2)), message -> message instanceof PreAccept || message instanceof Accept);
+            cluster.networkFilter.addFilter(anyId(), isId(ids(3, 3)), message -> message instanceof Accept);
+            cluster.networkFilter.addFilter(anyId(), anyId(), message -> message instanceof Accept.NotAccept);
+            assertThrows(ExecutionException.class, () -> getUninterruptibly(CoordinateTransaction.coordinate(node, txnId, txn), 30, TimeUnit.SECONDS));
+            cluster.networkFilter.clear();
+
+            CountDownLatch release = new CountDownLatch(1);
+            cluster.networkFilter.addFilter(isId(ids(4, 4)), isId(ids(1, 1)), message -> message instanceof BeginInvalidation || message instanceof Accept.NotAccept);
+            cluster.networkFilter.addFilter(isId(ids(4, 4)), isId(ids(3, 3)), message -> {
+                if (message instanceof Accept.NotAccept)
+                    Uninterruptibles.awaitUninterruptibly(release, 30, TimeUnit.SECONDS);
+                return false;
+            });
+            AsyncResult.Settable<Outcome> invalidation = AsyncResults.settable();
+            Invalidate.invalidate(cluster.get(4), txnId, key.toParticipants(), invalidation.settingCallback());
+            spinUntilSuccess(() -> assertEquals(Status.AcceptedInvalidate, status(cluster.get(2), key, txnId)), 10);
+
+            cluster.networkFilter.addFilter(isId(ids(1, 1)), isId(ids(2, 2)), message -> message instanceof BeginRecovery);
+            cluster.networkFilter.addFilter(isId(ids(1, 1)), id -> id.id == 3 || id.id == 7, message -> message instanceof Commit || message instanceof StableThenRead || message instanceof Apply);
+            getUninterruptibly(recover(node, txnId, txn), 30, TimeUnit.SECONDS);
+            spinUntilSuccess(() -> assertEquals(Status.Applied, status(cluster.get(2), key, txnId)), 10);
+
+            forget(cluster.get(3), key, ranges, syncId);
+            release.countDown();
+            assertThrows(ExecutionException.class, () -> getUninterruptibly(invalidation, 30, TimeUnit.SECONDS));
+
+            cluster.networkFilter.clear();
+            // the other shard is recovered again, and node 7 gets the write
+            getUninterruptibly(recover(cluster.get(5), txnId, txn), 30, TimeUnit.SECONDS);
+            spinUntilSuccess(() -> assertEquals(Status.Applied, status(cluster.get(7), otherKey, txnId)), 10);
+        }
+    }
+
+    /**
+     * The transaction takes the fast path, but nodes 5 and 6 don't get the decision. Node 3 has just gained its range, and
+     * forgets the transaction before node 4 invalidates it with nodes 3, 5 and 6.
+     */
+    @Test
+    void replicaThatHasForgottenTransactionDoesNotRejectFastPath() throws Throwable
+    {
+        Topology topology = topology(1, shard(range(0, 100), idList(1, 2, 3)), shard(range(100, 200), idList(5, 6, 7)), shard(range(200, 300), idList(4, 5, 6)));
+        try (MockCluster cluster = MockCluster.builder().nodes(7).topology(topology).agent(NeverSlowAgent::new).build())
+        {
+            Node node = cluster.get(1);
+            Keys keys = keys(10, 110);
+            Txn txn = writeTxn(keys);
+            TxnId txnId = node.nextTxnId(txn);
+            Ranges ranges = ranges(range(0, 100));
+            TxnId syncId = node.nextTxnIdWithDefaultFlags(ranges, ExclusiveSyncPoint, Range);
+
+            cluster.networkFilter.addFilter(anyId(), id -> id.id == 3 || id.id == 5 || id.id == 6, message -> message instanceof Commit || message instanceof StableThenRead || message instanceof Apply);
+            getUninterruptibly(CoordinateTransaction.coordinate(node, txnId, txn), 30, TimeUnit.SECONDS);
+            assertEquals(Status.PreAccepted, status(cluster.get(5), keys(110), txnId));
+
+            forget(cluster.get(3), keys(10), ranges, syncId);
+            cluster.networkFilter.addFilter(isId(ids(4, 4)), id -> id.id == 1 || id.id == 2 || id.id == 7, message -> message instanceof BeginInvalidation || message instanceof Accept.NotAccept);
+            AsyncResult.Settable<Outcome> invalidation = AsyncResults.settable();
+            Invalidate.invalidate(cluster.get(4), txnId, keys.toParticipants(), invalidation.settingCallback());
+            assertThrows(ExecutionException.class, () -> getUninterruptibly(invalidation, 30, TimeUnit.SECONDS));
+
+            cluster.networkFilter.clear();
+            getUninterruptibly(recover(cluster.get(5), txnId, txn), 30, TimeUnit.SECONDS);
+            for (int id : new int[]{ 5, 6, 7 })
+                spinUntilSuccess(() -> assertEquals(Status.Applied, status(cluster.get(id), keys(110), txnId)), 10);
+        }
+    }
+
+    /**
+     * Node 3 has just gained its range, and has forgotten a transaction that was never decided. The other replicas of the
+     * range have applied the sync point after it, so they know that it is invalid.
+     */
+    @ParameterizedTest
+    @CsvSource({ "true, false", "true, true", "false, false", "false, true" })
+    void undecidedTransactionEndsIfOneReplicaHasForgottenIt(boolean invalidate, boolean isOtherReplicaDown) throws Throwable
+    {
+        Topology topology = topology(1, shard(range(0, 100), idList(1, 2, 3)), shard(range(100, 200), idList(4, 5, 6)));
+        try (MockCluster cluster = MockCluster.builder().nodes(6).topology(topology).agent(NeverSlowAgent::new).build())
+        {
+            Node node = cluster.get(1);
+            Node other = cluster.get(4);
+            Keys keys = keys(10, 110);
+            Txn txn = writeTxn(keys);
+            TxnId txnId = node.nextTxnId(txn);
+            Ranges ranges = ranges(range(0, 100));
+            TxnId syncId = node.nextTxnIdWithDefaultFlags(ranges, ExclusiveSyncPoint, Range);
+            cluster.networkFilter.addFilter(anyId(), anyId(), message -> message instanceof PreAccept.PreAcceptOk || message instanceof Accept.NotAccept);
+            assertThrows(ExecutionException.class, () -> getUninterruptibly(CoordinateTransaction.coordinate(node, txnId, txn), 30, TimeUnit.SECONDS));
+            cluster.networkFilter.clear();
+
+            forget(cluster.get(3), keys(10), ranges, syncId);
+            for (int id : new int[]{ 1, 2 })
+                upsert(cluster.get(id), keys(10), ranges, syncId, LOCALLY_APPLIED_ONLY, SHARD_APPLIED_ONLY);
+            if (isOtherReplicaDown)
+                cluster.networkFilter.isolate(id(1));
+
+            AsyncResult.Settable<Outcome> result = AsyncResults.settable();
+            if (invalidate) Invalidate.invalidate(other, txnId, keys.toParticipants(), result.settingCallback());
+            else recover(other, txnId, txn).begin((outcome, failure) -> result.settingCallback().accept(outcome, failure));
+            assertEquals(ProgressToken.INVALIDATED.status, getUninterruptibly(result, 30, TimeUnit.SECONDS).asProgressToken().status);
+        }
+    }
+
+    /**
+     * Node 4 coordinates the transaction and node 1 invalidates it. Node 3 has just gained the range, and votes for the
+     * invalidation. It forgets the transaction before it gets the proposal of node 4.
+     */
+    @Test
+    void replicaThatHasForgottenTransactionDoesNotAcceptInvalidatedTransaction() throws Throwable
+    {
+        Topology topology = topology(1, shard(range(0, 100), idList(1, 2, 3)), shard(range(100, 200), idList(5, 6, 7)), shard(range(200, 300), idList(4, 5, 6)));
+        try (MockCluster cluster = MockCluster.builder().nodes(7).topology(topology).agent(NeverSlowAgent::new).build())
+        {
+            Node node = cluster.get(4);
+            Keys key = keys(10);
+            Txn txn = writeTxn(keys(10, 110));
+            TxnId txnId = node.nextTxnId(txn);
+            Ranges ranges = ranges(range(0, 100));
+            TxnId syncId = node.nextTxnIdWithDefaultFlags(ranges, ExclusiveSyncPoint, Range);
+
+            // it gets a later time than its id, so it has to be accepted
+            getUninterruptibly(cluster.get(1).coordinate(writeTxn(key)), 30, TimeUnit.SECONDS);
+
+            CountDownLatch release = new CountDownLatch(1);
+            cluster.networkFilter.addFilter(isId(ids(4, 4)), isId(ids(1, 1)), message -> message instanceof Accept);
+            cluster.networkFilter.addFilter(isId(ids(4, 4)), isId(ids(3, 3)), message -> {
+                if (message instanceof Accept)
+                    Uninterruptibles.awaitUninterruptibly(release, 30, TimeUnit.SECONDS);
+                return false;
+            });
+            AsyncResult<?> coordination = CoordinateTransaction.coordinate(node, txnId, txn).beginAsResult();
+            spinUntilSuccess(() -> assertEquals(Status.AcceptedSlow, status(cluster.get(2), key, txnId)), 10);
+
+            // only nodes 1 and 2 get the decision
+            cluster.networkFilter.addFilter(isId(ids(1, 1)), isId(ids(2, 2)), message -> message instanceof BeginInvalidation || message instanceof Accept.NotAccept);
+            cluster.networkFilter.addFilter(isId(ids(1, 1)), id -> id.id >= 3, message -> message instanceof Commit.Invalidate);
+            AsyncResult.Settable<Outcome> invalidation = AsyncResults.settable();
+            Invalidate.invalidate(cluster.get(1), txnId, key.toParticipants(), invalidation.settingCallback());
+            assertEquals(ProgressToken.INVALIDATED, getUninterruptibly(invalidation, 30, TimeUnit.SECONDS));
+            spinUntilSuccess(() -> assertEquals(Status.Invalidated, status(cluster.get(2), key, txnId)), 10);
+
+            forget(cluster.get(3), key, ranges, syncId);
+            release.countDown();
+            assertThrows(ExecutionException.class, () -> getUninterruptibly(coordination, 30, TimeUnit.SECONDS));
+
+            cluster.networkFilter.clear();
+            AsyncResult.Settable<Outcome> other = AsyncResults.settable();
+            Invalidate.invalidate(cluster.get(5), txnId, key.toParticipants(), other.settingCallback());
+            getUninterruptibly(other, 30, TimeUnit.SECONDS);
+            for (int id : new int[]{ 5, 6, 7 })
+                spinUntilSuccess(() -> assertEquals(Status.Invalidated, status(cluster.get(id), keys(110), txnId)), 10);
+        }
+    }
+
+    // so that no node recovers the transaction by itself
+    private static class NeverSlowAgent extends TestAgent
+    {
+        private NeverSlowAgent(TimeService time)
+        {
+            super(time);
+        }
+
+        @Override
+        public long slowCoordinatorDelay(Node node, SafeCommandStore safeStore, TxnId txnId, TimeUnit units, int attempt)
+        {
+            return units.convert(60, TimeUnit.SECONDS);
+        }
+
+        @Override
+        public long slowReplicaDelay(Node node, SafeCommandStore safeStore, TxnId txnId, int attempt, ProgressLog.BlockedUntil blockedUntil, TimeUnit units)
+        {
+            return units.convert(60, TimeUnit.SECONDS);
+        }
+
+        // the coordinator gives up the fast path if its own answer is slow
+        @Override
+        public long selfSlowAt(TxnId txnId, MessageType messageType, TimeUnit unit)
+        {
+            return 0;
+        }
+    }
+
+    private static AsyncChain<? extends Outcome> recover(Node node, TxnId txnId, Txn txn)
+    {
+        return node.recover(txnId, Infer.InvalidIf.NotKnownToBeInvalid, txn.keys().toRoute(IntKey.routing(10)), LatentStoreSelector.standard());
+    }
+
+    private static Status status(Node node, Keys keys, TxnId txnId) throws Throwable
+    {
+        AtomicReference<Status> status = new AtomicReference<>();
+        getUninterruptibly(node.commandStores().forEach("Test", txnId, keys.toParticipants(), 1, 1, safeStore -> {
+            SafeCommand safeCommand = safeStore.ifInitialised(txnId);
+            status.set(safeCommand == null ? Status.NotDefined : safeCommand.current().status());
+        }));
+        return status.get();
     }
 
     private static void forget(Node node, Keys keys, Ranges ranges, TxnId before) throws Throwable
     {
+        upsert(node, keys, ranges, before, UNREADY_ONLY, SHARD_APPLIED_ONLY);
+    }
+
+    private static void upsert(Node node, Keys keys, Ranges ranges, TxnId before, SomeStatus... statuses) throws Throwable
+    {
         getUninterruptibly(node.commandStores().forEach("Test", keys.toParticipants(), 1, 1, safeStore -> {
-            safeStore.upsertRedundantBefore(RedundantBefore.create(ranges, before, UNREADY_ONLY));
-            safeStore.upsertRedundantBefore(RedundantBefore.create(ranges, before, SHARD_APPLIED_ONLY));
+            for (SomeStatus status : statuses)
+                safeStore.upsertRedundantBefore(RedundantBefore.create(ranges, before, status));
         }));
     }
 
@@ -363,7 +604,7 @@ public class CoordinateTransactionTest
         }
         catch (ExecutionException e)
         {
-            assertEquals(Preempted.class, e.getCause().getClass());
+            assertEquals(ballot.equals(Ballot.ZERO) ? Preempted.class : LogFaultException.class, e.getCause().getClass());
             return false;
         }
     }
