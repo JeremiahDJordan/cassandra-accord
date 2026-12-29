@@ -71,7 +71,10 @@ public class PackedKeyTracker
             return 0; // stale callback for earlier round OR different command store
 
         int start = roundSize * roundIndex;
-        int end = Math.min((roundSize + 1) * roundIndex, route.size());
+        if (start >= route.size())
+            return 0; // the route has changed since
+
+        int end = Math.min(roundSize * (roundIndex + 1), route.size());
 
         Ranges sliceRanges = epoch.all().rangesForNode(from);
         Route<?> ready = route.slice(start, end)
@@ -108,8 +111,8 @@ public class PackedKeyTracker
 
     static int computeBitSet(Route<?> route, Unseekables<?> intersecting, int roundIndex, int roundSize)
     {
-        int bitSet = 0, start = roundSize * roundIndex, ai = start, bi = 0;
-        for (int i = 0; i < intersecting.size(); ++i)
+        int bitSet = 0, start = roundSize * roundIndex, end = Math.min(start + roundSize, route.size()), ai = start, bi = 0;
+        while (ai < end)
         {
             long abi = route.findNextSameKindIntersection(ai, (Unseekables) intersecting, bi);
             if (abi < 0)
@@ -117,7 +120,9 @@ public class PackedKeyTracker
 
             ai = (int) abi;
             bi = (int) (abi >>> 32);
-            bitSet |= 1 << (ai - start);
+            if (ai < end)
+                bitSet |= 1 << (ai - start);
+            ++ai;
         }
         return bitSet;
     }
