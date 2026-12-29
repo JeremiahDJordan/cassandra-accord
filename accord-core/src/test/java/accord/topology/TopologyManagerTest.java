@@ -892,6 +892,25 @@ public class TopologyManagerTest
         Assertions.assertEquals(epoch, manager.epoch());
     }
 
+    @Test
+    void epochsAreOnlyForgottenWithoutRangesAndCommandStores()
+    {
+        Range range = range(0, 100);
+        TopologyManager manager = createTopologyManager();
+        manager.reportTopology(topology(1, shard(range, idList(1, 2, 3))));
+        Assertions.assertFalse(manager.forgetEpochsIfUnused());
+
+        manager.reportTopology(topology(2, shard(range, idList(2, 3, 4))));
+        Assertions.assertFalse(manager.forgetEpochsIfUnused());
+        manager.reportTopology(topology(5, shard(range, idList(2, 3, 4))));
+        Assertions.assertEquals(2, manager.epoch());
+
+        manager.onEpochRetired(Ranges.of(range), 1);
+        Assertions.assertTrue(manager.forgetEpochsIfUnused());
+        manager.reportTopology(topology(5, shard(range, idList(2, 3, 4))));
+        Assertions.assertEquals(5, manager.epoch());
+    }
+
     /**
      * Each missing epoch is retried, but if the peers have retired them, this is only reported once per interval for all
      */
