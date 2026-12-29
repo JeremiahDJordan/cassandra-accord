@@ -214,6 +214,24 @@ public class TopologyManager
             node.commandStores().removeCommandStoresBefore(removeCommandStoresBefore);
     }
 
+    /**
+     * To be called while the node starts, before it learns of epochs that don't follow on ours because the other nodes have
+     * retired those between. Then we need none of our own either, unless we own ranges or have command stores left.
+     *
+     * @return whether the next topology can have any epoch
+     */
+    public synchronized boolean forgetEpochsIfUnused()
+    {
+        if (!active.currentLocal().isEmpty() || node.commandStores().count() > 0)
+            return false;
+
+        active = ActiveEpochs.empty(this);
+        while (!pending.isEmpty())
+            pending.removeFirst(pending.minEpoch());
+        pending.setMinPermitted(0);
+        return true;
+    }
+
     public TopologySorter.Supplier sorter()
     {
         return sorter;
@@ -564,7 +582,7 @@ public class TopologyManager
                     {
                         if (abort = active.isEmpty())
                         {
-                            while (this.pending.minEpoch() <= pending.epoch)
+                            while (!this.pending.isEmpty() && this.pending.minEpoch() <= pending.epoch)
                                 this.pending.removeFirst(this.pending.minEpoch());
                             update = !this.pending.isEmpty() && this.pending.atIndex(0).topology() != null;
                         }
