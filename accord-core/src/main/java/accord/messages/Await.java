@@ -513,7 +513,7 @@ public class Await extends AbstractRequest<Participants<?>, Void> implements Req
                 return null;
 
             Commands.updateRoute(safeStore, safeCommand, scope);
-            safeStore.progressLog().remoteCallback(safeStore, safeCommand, newStatus, callbackId, node.id());
+            safeStore.progressLog().remoteCallback(safeStore, safeCommand, newStatus, callbackId, replyTo);
             return null;
         }
 

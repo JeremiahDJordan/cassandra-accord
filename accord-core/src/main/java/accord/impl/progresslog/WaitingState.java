@@ -901,6 +901,10 @@ abstract class WaitingState extends HomeState
                 return;
             }
 
+            // a report for keys can also arrive while we wait for the home key
+            if (!hasAwaitStarted())
+                return;
+
             callbackId >>= 1;
             Invariants.nonNull(safeCommand);
             Route<?> route = Route.castToRoute(safeCommand.current().maxParticipants());
@@ -913,7 +917,7 @@ abstract class WaitingState extends HomeState
             int updateBitSet;
             try
             {
-                ActiveEpoch epoch = owner.node().topology().active().get(txnId.epoch());
+                ActiveEpoch epoch = owner.node().topology().active().get(querying.fetchEpoch(txnId, safeCommand.current().executeAtIfKnown()));
                 updateBitSet = roundCallbackBitSet(epoch, from, slicedRoute, callbackId, roundIndex, roundSize);
             }
             catch (TopologyException e)
@@ -931,6 +935,9 @@ abstract class WaitingState extends HomeState
             }
 
             int bitSet = awaitBitSet(roundSize);
+            if ((bitSet & updateBitSet) == 0)
+                return;
+
             bitSet &= ~updateBitSet;
             setAwaitBitSet(bitSet, roundSize);
 
