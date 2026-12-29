@@ -26,12 +26,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
 import accord.api.AsyncExecutor;
 import accord.api.LocalListeners;
 import accord.api.Result;
+import accord.impl.IntKey;
 import accord.impl.TestAgent;
 import accord.impl.mock.MockCluster;
 import accord.impl.mock.MockStore;
@@ -41,8 +43,10 @@ import accord.local.BootstrapReason;
 import accord.local.LogFaultException;
 import accord.local.MapReduceCommandStores.Refuse;
 import accord.local.Node;
+import accord.local.RedundantBefore;
 import accord.local.SafeCommand;
 import accord.local.SafeCommandStore;
+import accord.local.TimeService;
 import accord.local.UniqueTimeService.AtomicUniqueAutoStaleTimes;
 import accord.messages.AbstractRequest;
 import accord.messages.Accept;
@@ -50,6 +54,7 @@ import accord.messages.BeginInvalidation;
 import accord.messages.Callback;
 import accord.messages.PreAccept;
 import accord.messages.Request;
+import accord.primitives.Ballot;
 import accord.primitives.Keys;
 import accord.primitives.ProgressToken;
 import accord.primitives.Range;
@@ -79,15 +84,19 @@ import static accord.Utils.topology;
 import static accord.Utils.writeTxn;
 import static accord.impl.IntKey.keys;
 import static accord.impl.IntKey.range;
+import static accord.local.RedundantStatus.SomeStatus.SHARD_APPLIED_ONLY;
+import static accord.local.RedundantStatus.SomeStatus.UNREADY_ONLY;
 import static accord.primitives.Routable.Domain.Key;
 import static accord.primitives.Routable.Domain.Range;
 import static accord.primitives.Txn.Kind.EphemeralRead;
+import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
 import static accord.primitives.Txn.Kind.Read;
 import static accord.primitives.Txn.Kind.VisibilitySyncPoint;
 import static accord.primitives.Txn.Kind.Write;
 import static accord.primitives.TxnId.FastPath.PrivilegedCoordinatorWithDeps;
 import static accord.utils.async.AsyncChainUtils.getUninterruptibly;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -148,6 +157,152 @@ public class CoordinateTransactionTest
             cluster.networkFilter.isolate(ids(4, 5));
             assertRefused(() -> coordinateUnlessRejected(node, txn));
         }
+    }
+
+    @Test
+    void rejectedTransactionIsInvalidated() throws Throwable
+    {
+        try (MockCluster cluster = MockCluster.builder().nodes(3).topology(REJECTING1).build())
+        {
+            Keys keys = keys(10);
+            Txn txn = writeTxn(keys);
+            TxnId txnId = nextRejectedTxnId(cluster, txn);
+            Rejected rejected = coordinateRejected(cluster.get(1), txnId, txn);
+            assertTrue(rejected.isInvalidated());
+            assertFalse(rejected.isOverloaded());
+
+            cluster.networkFilter.clear();
+            assertEquals(ProgressToken.INVALIDATED, invalidate(cluster.get(2), txnId, keys));
+            assertEquals(MockStore.RESULT, getUninterruptibly(cluster.get(1).coordinate(txn)));
+        }
+    }
+
+    /**
+     * Another node may still apply it
+     */
+    @Test
+    void rejectedTransactionIsNotInvalidatedWithoutQuorum() throws Throwable
+    {
+        try (MockCluster cluster = MockCluster.builder().nodes(3).topology(REJECTING1).build())
+        {
+            Txn txn = writeTxn(keys(10));
+            TxnId txnId = nextRejectedTxnId(cluster, txn);
+            cluster.networkFilter.addFilter(anyId(), isId(ids(2, 3)), isMessageType(Accept.NotAccept.class));
+            Rejected rejected = coordinateRejected(cluster.get(1), txnId, txn);
+            assertFalse(rejected.isInvalidated());
+        }
+    }
+
+    @Test
+    void transactionThatIsTooOldIsOverloaded() throws Throwable
+    {
+        try (MockCluster cluster = MockCluster.builder().agent(RejectingAgent::new).build())
+        {
+            Node node = cluster.get(1);
+            Txn txn = writeTxn(keys(10));
+            Rejected rejected = coordinateRejected(node, node.nextTxnId(txn), txn);
+            assertTrue(rejected.isOverloaded());
+            assertTrue(rejected.isInvalidated());
+            assertTrue(rejected.rethrowable().isOverloaded());
+            assertTrue(rejected.rethrowable().isInvalidated());
+        }
+    }
+
+    private static class RejectingAgent extends TestAgent
+    {
+        RejectingAgent(TimeService time)
+        {
+            super(time);
+        }
+
+        @Override
+        public boolean rejectPreAccept(TimeService time, TxnId txnId)
+        {
+            return true;
+        }
+    }
+
+    /**
+     * It doesn't know any more whether it has promised or accepted something else for a recovery
+     */
+    @Test
+    void replicaThatHasForgottenTransactionDoesNotInvalidateForItsCoordinator() throws Throwable
+    {
+        try (MockCluster cluster = MockCluster.builder().nodes(3).topology(REJECTING1).build())
+        {
+            Node node = cluster.get(1);
+            Keys keys = keys(10);
+            Txn txn = writeTxn(keys);
+            TxnId txnId = node.nextTxnId(txn);
+            Ranges ranges = ranges(range(0, 100));
+            TxnId syncId = node.nextTxnIdWithDefaultFlags(ranges, ExclusiveSyncPoint, Range);
+            // only pre-accepted
+            cluster.networkFilter.addFilter(anyId(), anyId(), message -> message instanceof PreAccept.PreAcceptOk || message instanceof Accept.NotAccept);
+            assertThrows(ExecutionException.class, () -> getUninterruptibly(CoordinateTransaction.coordinate(node, txnId, txn), 30, TimeUnit.SECONDS));
+            cluster.networkFilter.clear();
+
+            // it has bootstrapped again, and the shard has applied what comes before
+            forget(node, keys, ranges, syncId);
+            // the others answer later
+            cluster.networkFilter.addFilter(isId(ids(2, 3)), anyId(), message -> {
+                if (message instanceof Accept.AcceptReply)
+                    Uninterruptibles.sleepUninterruptibly(200, TimeUnit.MILLISECONDS);
+                return false;
+            });
+            assertTrue(proposeInvalidate(node, Ballot.ZERO, txnId));
+            cluster.networkFilter.clear();
+
+            forget(cluster.get(2), keys, ranges, syncId);
+            forget(cluster.get(3), keys, ranges, syncId);
+            assertFalse(proposeInvalidate(node, Ballot.ZERO, txnId));
+            assertTrue(proposeInvalidate(node, node.uniqueTimestamp(Ballot::fromValues), txnId));
+        }
+    }
+
+    private static void forget(Node node, Keys keys, Ranges ranges, TxnId before) throws Throwable
+    {
+        getUninterruptibly(node.commandStores().forEach("Test", keys.toParticipants(), 1, 1, safeStore -> {
+            safeStore.upsertRedundantBefore(RedundantBefore.create(ranges, before, UNREADY_ONLY));
+            safeStore.upsertRedundantBefore(RedundantBefore.create(ranges, before, SHARD_APPLIED_ONLY));
+        }));
+    }
+
+    private static boolean proposeInvalidate(Node node, Ballot ballot, TxnId txnId) throws Throwable
+    {
+        AsyncResult.Settable<Void> result = AsyncResults.settable();
+        Propose.NotAccept.proposeInvalidate(node, node.someExclusiveExecutor(), ballot, txnId, IntKey.routing(10), result.settingCallback());
+        try
+        {
+            getUninterruptibly(result, 30, TimeUnit.SECONDS);
+            return true;
+        }
+        catch (ExecutionException e)
+        {
+            assertEquals(Preempted.class, e.getCause().getClass());
+            return false;
+        }
+    }
+
+    private static final Topology REJECTING1 = topology(1, shard(range(0, 100), idList(1, 2, 3)));
+    private static final Topology REJECTING2 = topology(2, shard(range(0, 100), idList(1, 2, 3)));
+
+    private static Rejected coordinateRejected(Node node, TxnId txnId, Txn txn)
+    {
+        return (Rejected) assertThrows(ExecutionException.class, () -> getUninterruptibly(CoordinateTransaction.coordinate(node, txnId, txn), 30, TimeUnit.SECONDS)).getCause();
+    }
+
+    // an id of epoch 1 that is older than a sync point of epoch 2, which isn't decided yet
+    private static TxnId nextRejectedTxnId(MockCluster cluster, Txn txn) throws Throwable
+    {
+        cluster.networkFilter.addFilter(anyId(), anyId(), message -> message instanceof AbstractRequest && !(message instanceof PreAccept) && ((AbstractRequest<?, ?>) message).txnId.isSyncPoint());
+        Node node = cluster.get(1);
+        TxnId txnId = node.nextTxnId(txn);
+        assertEquals(1, txnId.epoch());
+        for (Node n : cluster)
+            n.topology().reportTopology(REJECTING2);
+        Ranges ranges = ranges(range(0, 100));
+        assertThrows(ExecutionException.class, () -> getUninterruptibly(CoordinateSyncPoint.exclusive(node, node.nextTxnIdWithDefaultFlags(ranges, ExclusiveSyncPoint, Range), ranges), 30, TimeUnit.SECONDS));
+        return txnId;
     }
 
     @Test

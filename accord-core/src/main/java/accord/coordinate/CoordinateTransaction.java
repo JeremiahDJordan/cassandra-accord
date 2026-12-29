@@ -123,6 +123,13 @@ public class CoordinateTransaction extends CoordinatePreAccept<Result>
             contact(null, false);
     }
 
+    private boolean isOverloaded(SortedListMap<Node.Id, PreAcceptOk> oks)
+    {
+        // TODO (expected): calculate this per shard?
+        int count = (int) oks.foldlNonNullValues((ok, v) -> ok.witnessedAt.is(SOFT_REJECT) ? v + 1 : v, 0L);
+        return count > 0 && node.agent().hardReject(count, oks.size());
+    }
+
     @Override
     void onPreAccepted(Topologies topologies, SortedListMap<Node.Id, PreAcceptOk> oks)
     {
@@ -133,18 +140,18 @@ public class CoordinateTransaction extends CoordinatePreAccept<Result>
             // the behaviour on PreAccept that does not calculate Deps if we are a voting replica and mark REJECTED;
             // that is, if we have some earlier topology where the lack of deps would be an invalid quorum vote, we must reject the transaction
             // otherwise, if we have somehow reached a medium or fast path decision this vote can be safely ignored
-            finishWithFailure(Rejected.rejected(node.agent(), txnId, scope.homeKey()));
+            boolean overloaded = isOverloaded(oks) || node.agent().rejectPreAccept(node, txnId);
+            finishWithFailure(overloaded ? Rejected.overloaded(node.agent(), txnId, scope.homeKey())
+                                         : Rejected.rejected(node.agent(), txnId, scope.homeKey()));
             return;
         }
 
         if (executeAt.is(SOFT_REJECT))
         {
-            // count soft rejects, and hard reject if too many
-            int count = (int) oks.foldlNonNullValues((ok, v) -> ok.witnessedAt.is(SOFT_REJECT) ? v + 1 : v, 0L);
-            // TODO (expected): calculate this per shard?
-            if (node.agent().hardReject(count, oks.size()))
+            // hard reject if too many
+            if (isOverloaded(oks))
             {
-                finishWithFailure(Rejected.rejected(node.agent(), txnId, scope.homeKey()));
+                finishWithFailure(Rejected.overloaded(node.agent(), txnId, scope.homeKey()));
                 return;
             }
             executeAt = executeAt.removeFlag(SOFT_REJECT);

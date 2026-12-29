@@ -30,20 +30,54 @@ import accord.utils.Invariants;
  */
 public class Rejected extends Invalidated
 {
+    private final boolean overloaded;
+    private volatile boolean invalidated;
+
     public static Rejected rejected(Agent agent, TxnId txnId, @Nullable RoutingKey homeKey)
     {
         agent.coordinatorEvents().onRejected(txnId);
-        return new Rejected(txnId, homeKey);
+        return new Rejected(txnId, homeKey, false);
     }
 
-    private Rejected(TxnId txnId, @Nullable RoutingKey homeKey)
+    public static Rejected overloaded(Agent agent, TxnId txnId, @Nullable RoutingKey homeKey)
+    {
+        agent.coordinatorEvents().onRejected(txnId);
+        return new Rejected(txnId, homeKey, true);
+    }
+
+    private Rejected(TxnId txnId, @Nullable RoutingKey homeKey, boolean overloaded)
     {
         super(txnId, homeKey);
+        this.overloaded = overloaded;
     }
 
     private Rejected(TxnId txnId, @Nullable RoutingKey homeKey, Rejected cause)
     {
         super(txnId, homeKey, cause);
+        this.overloaded = cause.overloaded;
+        this.invalidated = cause.invalidated;
+    }
+
+    void setInvalidated()
+    {
+        invalidated = true;
+    }
+
+    /**
+     * Whether a quorum has accepted the invalidation. The transaction can't take effect any more then, and can be
+     * coordinated again with a new id
+     */
+    public boolean isInvalidated()
+    {
+        return invalidated;
+    }
+
+    /**
+     * Whether the replicas have too much work, or got the transaction too late, rather than its epoch being too old
+     */
+    public boolean isOverloaded()
+    {
+        return overloaded;
     }
 
     @Override
